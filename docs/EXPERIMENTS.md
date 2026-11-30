@@ -1801,3 +1801,23 @@ is faster than A by 5-15 % (21.0 MB/s on 11-14); the send has 0 `unable to injec
 Refuted if B's bursts still stop at 43 (the iPhone does not take the exponent from TLV 0x11), or if B loses frames A
 does not (`air-check.py` retries, the iPhone's retry share). Revert paths: `--vht-ampdu-exp 3`; the MTU through an
 old helper; the backpressure only by rebuilding OWL from the previous patch.
+
+### Code pass 2026-11-30, second round (no radio run) — **built; one bug reproduced offline**
+- **gzip uploads (Macs) could fail or hang at the end.** flate2's write-side decoder hands each piece of output on
+  one write late (`zio::Writer::write_with_status` dumps the previous output first), and `Container::finish`
+  called `try_finish()` without passing the last piece to the cpio parser. Reproduced in the scratchpad against the
+  previous commit: a valid gzip cpio fed in one piece gave `archive ended before its trailer`. The trailer could
+  also sit in the decoder until the body ended, while a sender that withholds its last chunk until our reply
+  (iOS 26+ does) would wait for us until the stall timeout. **Fixed:** the decoder is flushed after every piece and
+  `finish` drains it; checked with one and two gzip members fed whole, by 1 byte, 1000 bytes and 64 KiB: the
+  trailer is seen while data arrives and the file is byte-identical. dvzip (iPhones) was not affected.
+- **Accepting after a long question read the whole spool into memory** (up to 256 MiB): now one 1 MiB block at a
+  time into the extractor's bounded queue.
+- **OWL wrote peer names unfiltered into its log**, which the helper parses: a device in range could end a line with
+  its AWDL hostname and forge the next (e.g. `remove peer <the iPhone>`). OWL replaces control characters in names;
+  the helper only reads messages that start with what OWL writes and takes a sequence from the end of its line.
+- **mDNS browse tables were unbounded** (any device on the link adds instances and hosts that never expire, and each
+  query re-asks every unresolved one): at most 256 of each, 8 addresses per host.
+- **The helper log in /run grew without end** with the background listener: moved to `.1` past 1 MiB at session start.
+- Reviewed, no change: OWL's TLV readers (bounds-checked; the chanseq copy fits `struct awdl_chan`), the mDNS parser
+  (all reads checked), the rtw89 `awdl_ba` patch (length checks before every field, bounded queue, wiphy lock).

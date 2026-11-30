@@ -1206,7 +1206,7 @@ index eaa9945..ea77983 100644
  
  typedef void (*awdl_peer_cb)(struct awdl_peer *, void *arg);
 diff --git a/src/rx.c b/src/rx.c
-index 9c0d68e..4c2ae66 100644
+index 9c0d68e..0ae4feb 100644
 --- a/src/rx.c
 +++ b/src/rx.c
 @@ -102,6 +102,8 @@ int awdl_handle_chanseq_tlv(struct awdl_peer *src, const struct buf *val,
@@ -1218,7 +1218,20 @@ index 9c0d68e..4c2ae66 100644
  	return RX_OK;
  
  wire_error:
-@@ -205,9 +207,46 @@ wire_error:
+@@ -152,6 +154,12 @@ int awdl_handle_arpa_tlv(struct awdl_peer *src, const struct buf *val,
+                          struct awdl_state *state __attribute__((unused))) {
+ 	// READ_U8(val, 0, &flags); /* semantics unclear, ignore */
+ 	READ_INT_STRING(val, 1, src->name, HOST_NAME_LENGTH_MAX);
++	/* The name comes from any device in range and goes into our log, which the helper parses
++	 * ("add peer", "changed channel sequence"): no control characters, so it cannot end a
++	 * line and forge the next one. UTF-8 bytes (0x80 and up) are kept. */
++	for (char *c = src->name; *c; c++)
++		if ((unsigned char) *c < 0x20 || *c == 0x7f)
++			*c = '?';
+ 	return RX_OK;
+ wire_error:
+ 	return RX_TOO_SHORT;
+@@ -205,9 +213,46 @@ wire_error:
  	return RX_TOO_SHORT;
  }
  
@@ -1265,7 +1278,7 @@ index 9c0d68e..4c2ae66 100644
  		case AWDL_SYNCHRONIZATON_PARAMETERS_TLV:
  			return awdl_handle_sync_params_tlv(src, val, state, tsft);
  		case AWDL_CHAN_SEQ_TLV:
-@@ -306,8 +345,21 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
+@@ -306,8 +351,21 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
  	}
  
  	if (buf_len(frame) > 0) {
@@ -1289,7 +1302,7 @@ index 9c0d68e..4c2ae66 100644
  	}
  
  	if (subtype == AWDL_ACTION_MIF)
-@@ -374,15 +426,24 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+@@ -374,15 +432,24 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
  	read_be16(frame, 6, &ether_type);
  	buf_strip(frame, sizeof(struct awdl_data));
  
@@ -1321,7 +1334,7 @@ index 9c0d68e..4c2ae66 100644
  	(*out)++;
  
  	return RX_OK;
-@@ -390,12 +451,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+@@ -390,12 +457,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
  
  int awdl_rx_data_amsdu(const struct buf *frame, struct buf ***out, const struct ether_addr *src __attribute__((unused)),
                         const struct ether_addr *dst __attribute__((unused)), struct awdl_state *state) {
@@ -1339,7 +1352,7 @@ index 9c0d68e..4c2ae66 100644
  		READ_ETHER_ADDR(frame, 0, &dst_a);
  		READ_ETHER_ADDR(frame, 6, &src_a);
  		READ_BE16(frame, 12, &len_a);
-@@ -417,7 +482,8 @@ wire_error:
+@@ -417,7 +488,8 @@ wire_error:
  	return RX_TOO_SHORT;
  }
  
@@ -1349,7 +1362,7 @@ index 9c0d68e..4c2ae66 100644
  	struct ieee80211_radiotap_iterator iter;
  	int err;
  
-@@ -440,6 +506,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
+@@ -440,6 +512,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
  				case IEEE80211_RADIOTAP_DBM_ANTSIGNAL: /* https://www.radiotap.org/fields/Antenna%20signal.html */
  					if (rssi)
  						*rssi = *(signed char *) iter.this_arg;
@@ -1361,7 +1374,7 @@ index 9c0d68e..4c2ae66 100644
  				default:
  					/* ignore */
  					break;
-@@ -469,10 +540,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -469,10 +546,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	uint16_t fc, qosc; /* frame and QoS control */
  	signed char rssi;
  	uint64_t tsft;
@@ -1376,7 +1389,7 @@ index 9c0d68e..4c2ae66 100644
  		return RX_UNEXPECTED_FORMAT;
  	BUF_STRIP(frame, le16toh(((const struct ieee80211_radiotap_header *) buf_data(frame))->it_len));
  
-@@ -486,17 +559,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -486,17 +565,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	to = &ieee80211->addr1;
  	fc = le16toh(ieee80211->frame_control);
  

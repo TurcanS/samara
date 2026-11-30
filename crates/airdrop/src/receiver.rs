@@ -607,20 +607,24 @@ impl Spool {
         self.file.as_mut().expect("just set").write_all(data)
     }
 
-    /// The spooled bytes, in order, in blocks.
-    fn drain(self) -> std::io::Result<Vec<Vec<u8>>> {
-        let Some(mut f) = self.file else { return Ok(if self.mem.is_empty() { vec![] } else { vec![self.mem] }) };
-        f.rewind()?;
-        let mut blocks = vec![];
-        loop {
-            let mut b = vec![0u8; 1 << 20];
-            let n = f.read(&mut b)?;
-            if n == 0 {
-                return Ok(blocks);
-            }
-            b.truncate(n);
-            blocks.push(b);
+    /// Make the spooled bytes readable from the start (`next_block`).
+    fn rewind(&mut self) -> std::io::Result<()> {
+        match &mut self.file {
+            Some(f) => f.rewind(),
+            None => Ok(()),
         }
+    }
+
+    /// The next spooled block, in order; None at the end. One block at a time: the whole
+    /// spool (up to 256 MiB on disk) was read into memory at once before 2026-11-30.
+    fn next_block(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let Some(f) = &mut self.file else {
+            return Ok(Some(std::mem::take(&mut self.mem)).filter(|m| !m.is_empty()));
+        };
+        let mut b = vec![0u8; 1 << 20];
+        let n = f.read(&mut b)?;
+        b.truncate(n);
+        Ok((n > 0).then_some(b))
     }
 }
 
@@ -750,7 +754,8 @@ async fn spool_until_decided(grant: &mut Grant, conn: &mut Conn<Stream>, dec: &m
         return Ok(false);
     }
     progress.set_enabled(shown);
-    for block in spool.drain().map_err(ConnError::Io)? {
+    spool.rewind().map_err(ConnError::Io)?;
+    while let Some(block) = spool.next_block().map_err(ConnError::Io)? {
         if !sink.put(block).await {
             break;
         }

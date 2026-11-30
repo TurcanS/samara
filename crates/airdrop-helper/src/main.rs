@@ -73,6 +73,7 @@ fn probe(iface: &str) {
 }
 
 fn up(args: &args::Up) -> ExitCode {
+    out::rotate_log();
     out::set_verbose(args.verbose);
     log(&format!("---- up {} mode={:?} channel={}", args.iface, args.mode, args.channel));
     if args.go_channel.is_some() || args.borrow_radio == BorrowRadio::Roc || args.mode == Mode::Exclusive {

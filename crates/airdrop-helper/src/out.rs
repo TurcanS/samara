@@ -26,6 +26,17 @@ fn timestamp() -> String {
     }
 }
 
+/// The log lives in /run (memory) and every session appends to it; with the background
+/// listener that is many sessions between reboots. Past this size it moves to `.1` (the one
+/// before it is dropped) when a session starts.
+const LOG_ROTATE_BYTES: u64 = 1 << 20;
+
+pub fn rotate_log() {
+    if std::fs::metadata(HELPER_LOG).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
+        let _ = std::fs::rename(HELPER_LOG, format!("{HELPER_LOG}.1"));
+    }
+}
+
 fn logfile(line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(HELPER_LOG) {
         let _ = writeln!(f, "{} {line}", timestamp());

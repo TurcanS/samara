@@ -116,6 +116,10 @@ impl Container {
             Self::Gzip(d) => {
                 for piece in data.chunks(GZIP_SLICE) {
                     d.write_all(piece).map_err(|e| unsafe_archive(format!("bad gzip stream: {e}")))?;
+                    // flate2 hands output on one write late; without the flush the archive's
+                    // trailer can sit in the decoder until the body ends, while a sender that
+                    // withholds its last chunk until our reply (iOS 26+) waits for us.
+                    d.flush().map_err(|e| unsafe_archive(format!("bad gzip stream: {e}")))?;
                     let out = std::mem::take(&mut d.get_mut().0);
                     if !out.is_empty() {
                         sink(&out)?;
@@ -166,11 +170,17 @@ impl Container {
         }
     }
 
-    fn finish(&mut self) -> Result<()> {
+    /// The body ended. flate2's writer hands each piece of output on one write late, so the
+    /// last piece (often the cpio trailer) only appears here, and goes to `sink` like the rest.
+    fn finish(&mut self, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         match self {
             Self::Sniffing(head) if !head.is_empty() => Err(unsafe_archive("truncated upload")),
             Self::Dvzip { header, need, .. } if *need > 0 || !header.is_empty() => Err(unsafe_archive("truncated dvzip stream")),
-            Self::Gzip(d) => d.try_finish().map_err(|_| unsafe_archive("truncated gzip stream")),
+            Self::Gzip(d) => {
+                d.try_finish().map_err(|_| unsafe_archive("truncated gzip stream"))?;
+                let out = std::mem::take(&mut d.get_mut().0);
+                if out.is_empty() { Ok(()) } else { sink(&out) }
+            }
             _ => Ok(()),
         }
     }
@@ -354,7 +364,10 @@ impl Extractor {
     /// The body ended: the archive must be complete. Keeps the files.
     pub fn finish(&mut self) -> Result<Vec<PathBuf>> {
         if !self.is_done() {
-            self.container.finish()?;
+            let mut container = std::mem::replace(&mut self.container, Container::Raw);
+            let result = container.finish(&mut |cpio| self.consume(cpio));
+            self.container = container;
+            result?;
             if !self.is_done() {
                 return Err(unsafe_archive("archive ended before its trailer"));
             }

@@ -217,20 +217,27 @@ struct Browse {
     reported: HashSet<String>,
 }
 
+/// Most service instances and host names a browse keeps. Anything on the link can announce
+/// records and none of them expire here, and every unresolved instance is asked about again
+/// in each query: without a bound a noisy or hostile neighbour grows both without end.
+const MAX_BROWSE: usize = 256;
+/// Most addresses kept per host name.
+const MAX_ADDRS: usize = 8;
+
 impl Browse {
     fn learn(&mut self, records: &[Record]) {
         for r in records {
             match &r.data {
                 RData::Ptr(target) if r.name == SERVICE && r.ttl > 0 => {
                     let t = target.to_ascii_lowercase();
-                    if !t.starts_with(&self.ignore) {
+                    if !t.starts_with(&self.ignore) && (self.instances.len() < MAX_BROWSE || self.instances.contains_key(&t)) {
                         self.instances.entry(t).or_default();
                     }
                 }
                 RData::Srv { port, target } => {
                     if let Some(i) = self.instances.get_mut(&r.name) {
                         i.srv = Some((*port, target.to_ascii_lowercase()));
-                    } else if r.name.ends_with(SERVICE) && !r.name.starts_with(&self.ignore) {
+                    } else if r.name.ends_with(SERVICE) && !r.name.starts_with(&self.ignore) && self.instances.len() < MAX_BROWSE {
                         self.instances.insert(r.name.clone(), Instance { srv: Some((*port, target.to_ascii_lowercase())), txt: vec![] });
                     }
                 }
@@ -240,8 +247,11 @@ impl Browse {
                     }
                 }
                 RData::Aaaa(a) => {
+                    if self.hosts.len() >= MAX_BROWSE && !self.hosts.contains_key(&r.name) {
+                        continue;
+                    }
                     let list = self.hosts.entry(r.name.clone()).or_default();
-                    if !list.contains(a) {
+                    if !list.contains(a) && list.len() < MAX_ADDRS {
                         list.push(*a);
                     }
                 }

@@ -309,17 +309,22 @@ impl PeerLog {
         }
     }
 
+    /// One line: `HH:MM:SS LEVEL: message`. Only messages that start with what OWL writes count,
+    /// and a sequence is read from the end of its line: a peer's name (any device in range picks
+    /// its own) sits in the middle and must not be able to pose as either.
     fn feed(&mut self, line: &str) {
-        if let Some(rest) = line.split("remove peer ").nth(1) {
-            let mac = rest.split_whitespace().next().unwrap_or_default();
-            self.peers.retain(|(m, _)| m != mac);
-        } else if let Some(rest) = line.split("add peer ").nth(1) {
-            let mac = rest.split_whitespace().next().unwrap_or_default().to_string();
+        let Some((_, msg)) = line.split_once(": ") else { return };
+        let first = |s: &str| s.split_whitespace().next().unwrap_or_default().to_string();
+        if let Some(rest) = msg.strip_prefix("remove peer ") {
+            let mac = first(rest);
+            self.peers.retain(|(m, _)| *m != mac);
+        } else if let Some(rest) = msg.strip_prefix("add peer ") {
+            let mac = first(rest);
             if !self.peers.iter().any(|(m, _)| *m == mac) {
                 self.peers.push((mac, None));
             }
-        } else if let Some((head, seq)) = line.split_once(" changed channel sequence to ") {
-            let mac = head.split("peer ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or_default().to_string();
+        } else if let Some((head, seq)) = msg.strip_prefix("peer ").and_then(|m| m.rsplit_once(" changed channel sequence to ")) {
+            let mac = first(head);
             let seq: Vec<u32> = seq.trim().split(',').filter_map(|n| n.trim().parse().ok()).collect();
             if seq.len() != 16 {
                 return;
