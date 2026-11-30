@@ -8,19 +8,20 @@
 
 mod args;
 mod ble;
-mod driver;
 mod genl;
 mod nl80211;
 mod nm;
 mod out;
 mod owl;
+mod plan;
 mod radio;
 mod session;
 mod sys;
 
 use args::{BorrowRadio, Cli, Cmd, Mode};
 use clap::Parser;
-use out::{emit, log};
+use airdrop_link::msg::{ErrorCode, Msg};
+use out::{emit, log, send};
 use serde_json::json;
 use session::{Session, Stop, HELPER_API};
 use std::process::ExitCode;
@@ -58,17 +59,19 @@ fn probe(iface: &str) {
     let channel = nl.as_mut().and_then(|n| n.interface(iface).ok()).and_then(|i| i.freq).and_then(sys::channel_of_freq);
     let monitor = wiphy.and_then(|w| nl.as_mut()?.supports_monitor(w).ok()).unwrap_or(false);
     // Channels the kernel would silently refuse to transmit on (regulatory No-IR).
-    let no_ir: Vec<u32> = radio::AWDL_CHANNELS
+    let no_ir: Vec<u32> = airdrop_link::channel::AWDL
         .into_iter()
         .filter(|&c| wiphy.is_some_and(|w| nl.as_mut().is_some_and(|n| n.freq_is_no_ir(w, sys::freq_of_channel(c)).unwrap_or(false))))
         .collect();
     let associated = nl.as_mut().and_then(|n| n.associated(iface).ok());
     let nm = nm::Nm::connect().ok();
+    let profile = airdrop_link::driver::Profile::read(std::path::Path::new("/"), iface);
     let connection = nm.as_ref().and_then(|n| n.active_connection(iface).ok().flatten()).map(|(_, name)| name);
     emit("probe", json!({
         "api": HELPER_API, "iface": iface, "phy": phy, "owl": owl::find(), "channel": channel, "monitor": monitor,
         "no_ir": no_ir, "associated": associated, "nm_state": nm.as_ref().and_then(|n| n.device_state(iface).ok()),
-        "connection": connection, "ht_driver": owl::ht_driver_loaded(),
+        "connection": connection, "ht_driver": profile.family == airdrop_link::driver::Family::Mt7921 && profile.ht_rates(),
+        "profile": profile,
     }));
 }
 
@@ -77,20 +80,20 @@ fn up(args: &args::Up) -> ExitCode {
     out::set_verbose(args.verbose);
     log(&format!("---- up {} mode={:?} channel={}", args.iface, args.mode, args.channel));
     if args.go_channel.is_some() || args.borrow_radio == BorrowRadio::Roc || args.mode == Mode::Exclusive {
-        emit("error", json!({ "message": "exclusive mode, --go-channel and --borrow-radio roc were removed in the Rust helper: \
-                                          they take Wi-Fi down or were refuted on this chip. Use --mode borrow" }));
+        send(&Msg::error("exclusive mode, --go-channel and --borrow-radio roc were removed in the Rust helper: \
+                                          they take Wi-Fi down or were refuted on this chip. Use --mode borrow"));
         return ExitCode::from(1);
     }
     // Held until we exit: a second `up` must not "restore" this live session and kill its OWL.
     let _lock = match sys::lock_session() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            emit("error", json!({ "message": "another AirDrop session is running (stop it first, or if it hangs: \
-                                              sudo pkill -x airdrop-helper)" }));
+            send(&Msg::Error { message: "another AirDrop session is running (stop it first, or if it hangs: \
+                                              sudo pkill -x airdrop-helper)".into(), code: Some(ErrorCode::Busy) });
             return ExitCode::from(1);
         }
         Err(e) => {
-            emit("error", json!({ "message": format!("cannot lock {}: {e}", sys::LOCK_FILE) }));
+            send(&Msg::error(format!("cannot lock {}: {e}", sys::LOCK_FILE)));
             return ExitCode::from(1);
         }
     };
@@ -98,7 +101,7 @@ fn up(args: &args::Up) -> ExitCode {
     let mut session = match Session::new(args) {
         Ok(s) => s,
         Err(e) => {
-            emit("error", json!({ "message": e }));
+            send(&Msg::error(e));
             return ExitCode::from(1);
         }
     };
@@ -111,7 +114,7 @@ fn up(args: &args::Up) -> ExitCode {
         }
         Err(Stop::Interrupted) => {}
         Err(Stop::Failed(e)) => {
-            emit("error", json!({ "message": e }));
+            send(&Msg::error(e));
             code = ExitCode::from(1);
         }
     }
@@ -119,29 +122,33 @@ fn up(args: &args::Up) -> ExitCode {
     // SAFETY: SIG_IGN needs no handler.
     unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     session.down();
-    emit("down", json!({}));
+    send(&Msg::Down);
     code
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if matches!(cli.cmd, Cmd::Api) {
-        println!("{HELPER_API}");
-        return ExitCode::SUCCESS;
+    match &cli.cmd {
+        Cmd::Api => {
+            println!("{HELPER_API}");
+            return ExitCode::SUCCESS;
+        }
+        Cmd::Plan(a) => return plan::plan(a),
+        _ => {}
     }
     if !is_root() {
-        emit("error", json!({ "message": "airdrop-helper must run as root (via pkexec)" }));
+        send(&Msg::error("airdrop-helper must run as root (via pkexec)"));
         return ExitCode::from(1);
     }
     match cli.cmd {
-        Cmd::Api => unreachable!("handled above"),
+        Cmd::Api | Cmd::Plan(_) => unreachable!("handled above"),
         Cmd::Probe(a) => probe(&a.iface),
         Cmd::Recover(a) => {
             // A live session undoes its own changes; recovering under it would pull the radio
             // from a running transfer. A dead helper's lock is gone with it.
             let Ok(Some(_lock)) = sys::lock_session() else {
-                emit("error", json!({ "message": "an AirDrop session is still running; stop it first \
-                                                  (if it hangs: sudo pkill -x airdrop-helper, then recover)" }));
+                send(&Msg::Error { message: "an AirDrop session is still running; stop it first \
+                                                  (if it hangs: sudo pkill -x airdrop-helper, then recover)".into(), code: Some(ErrorCode::Busy) });
                 return ExitCode::from(1);
             };
             install_signals();

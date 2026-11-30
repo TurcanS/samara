@@ -60,7 +60,9 @@ pub fn link_code(message: &str) -> &'static str {
         "auth"
     } else if message.contains("airdrop-helper not found") || message.contains("older than this client") {
         "helper"
-    } else if message.contains("airdrop-helper.lock") || message.contains("already running") {
+    } else if message.contains("airdrop-helper.lock") || message.contains("already running")
+        || message.contains("another AirDrop session is running") || message.contains("session is still running") {
+        // Helpers before 2026-11-30 say so only in words; newer ones send `code: busy`.
         "busy"
     } else {
         "link"

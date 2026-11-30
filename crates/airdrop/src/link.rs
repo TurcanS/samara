@@ -11,6 +11,7 @@
 use crate::config::{Channel, Config, Mode};
 use crate::stop::Stop;
 use crate::util::which;
+use airdrop_link::msg::{ErrorCode, Mode as LinkMode, Msg};
 use serde_json::Value;
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
@@ -22,23 +23,30 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub const SYSTEM_HELPER: &str = "/usr/lib/airdrop/airdrop-helper";
-/// Bumped whenever the helper gains something the client relies on (docs/HELPER.md §5).
-pub const HELPER_API: u32 = 11;
-/// HT-capable mt7921e builds (as in the helper).
-pub const HT_DRIVER_SRCVERSIONS: [&str; 1] = ["199C7E82F589E3F103CBEC5"];
+pub use airdrop_link::HELPER_API;
+/// `Link::failed`'s reason when the helper exited without saying why.
+pub const HELPER_GONE: &str = "the AWDL helper stopped";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(180);
 const ADDR_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug)]
 pub enum LinkError {
-    Failed(String),
+    Failed(Failure),
     /// Ctrl-C while the link was coming up (it was taken down again).
     Interrupted,
 }
 
+/// Why the link could not come up: the text for the user, and the `--json` error code.
+#[derive(Debug)]
+pub struct Failure {
+    pub message: String,
+    pub code: &'static str,
+}
+
 impl From<String> for LinkError {
-    fn from(s: String) -> Self {
-        Self::Failed(s)
+    /// A failure on our side, or from a helper that gave no code: the code from the words.
+    fn from(message: String) -> Self {
+        Self::Failed(Failure { code: crate::events::link_code(&message), message })
     }
 }
 
@@ -107,7 +115,12 @@ pub fn station_channel(iface: &str) -> Option<u32> {
     rest.split_whitespace().next()?.parse().ok()
 }
 
+/// What runs the helper as root: pkexec, or `$AIRDROP_PKEXEC` (the QA suite runs a scripted
+/// helper through a stand-in that runs it as the user; it gains nothing a user does not have).
 fn pkexec() -> Result<PathBuf, String> {
+    if let Some(p) = crate::util::env("AIRDROP_PKEXEC") {
+        return Ok(PathBuf::from(p));
+    }
     which("pkexec").ok_or_else(|| "pkexec not found (install polkit)".into())
 }
 
@@ -119,12 +132,9 @@ pub async fn recover(iface: &str) -> Result<Vec<String>, String> {
         return Err("authorization was cancelled or denied".into());
     }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Ok(msg) = serde_json::from_str::<Value>(line) else { continue };
-        match msg["state"].as_str() {
-            Some("recovered") => {
-                return Ok(msg["steps"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default());
-            }
-            Some("error") => return Err(msg["message"].as_str().unwrap_or("recover failed").to_string()),
+        match Msg::parse(line) {
+            Msg::Recovered { steps } => return Ok(steps),
+            Msg::Error { message, .. } => return Err(message),
             _ => {}
         }
     }
@@ -150,8 +160,9 @@ pub struct Link {
     stdin: Option<ChildStdin>,
     pub iface: String,
     pub address: Ipv6Addr,
-    pub mode: String,
-    pub channel: String,
+    /// None until the helper said `up`.
+    pub mode: Option<LinkMode>,
+    pub channel: u32,
     quiet: bool,
     /// The Wi-Fi interface the session borrowed (`recover` needs it).
     wifi_iface: String,
@@ -166,10 +177,6 @@ pub struct Link {
     watcher: Option<JoinHandle<bool>>,
 }
 
-fn status(line: &str) -> Value {
-    serde_json::from_str(line).unwrap_or_else(|_| serde_json::json!({ "state": "log", "message": line.trim() }))
-}
-
 impl Link {
     /// Run the helper and wait until AWDL is up and awdl0 has its address. A stop request
     /// during bring-up takes everything down again before returning.
@@ -181,7 +188,7 @@ impl Link {
         // channel: then shared costs nothing and Wi-Fi stays up.
         let want = match (opts.channel, cfg.channel) {
             (Some(c), _) | (None, Channel::Fixed(c)) => c,
-            (None, Channel::Auto) => 149,
+            (None, Channel::Auto) => airdrop_link::channel::HOME,
         };
         let mode = match cfg.mode {
             _ if opts.channel.is_some() => "borrow",
@@ -227,7 +234,7 @@ impl Link {
         let (fail_tx, failed) = watch::channel(None);
         let (prefer_tx, prefer) = watch::channel(None);
         let mut link = Self {
-            child, stdin, iface: String::new(), address: Ipv6Addr::UNSPECIFIED, mode: String::new(), channel: "?".into(),
+            child, stdin, iface: String::new(), address: Ipv6Addr::UNSPECIFIED, mode: None, channel: 0,
             quiet: opts.quiet, wifi_iface: cfg.wifi_iface.clone(), failed, prefer, keepalive: None, watcher: None,
         };
         let started = tokio::select! {
@@ -248,7 +255,7 @@ impl Link {
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                Err(LinkError::Failed(format!("{iface} has no IPv6 link-local address")))
+                Err(LinkError::from(format!("{iface} has no IPv6 link-local address")))
             } => a,
             () = stop.wait() => Err(LinkError::Interrupted),
         };
@@ -278,41 +285,51 @@ impl Link {
                     }.into());
                 }
             };
-            let msg = status(&line);
-            let text = msg["message"].as_str().unwrap_or_default().to_string();
-            match msg["state"].as_str().unwrap_or_default() {
-                "up" => {
-                    self.iface = msg["iface"].as_str().unwrap_or("awdl0").to_string();
-                    self.mode = msg["mode"].as_str().unwrap_or("?").to_string();
-                    self.channel = msg["channel"].to_string();
-                    if msg["api"].as_u64().unwrap_or(0) < u64::from(HELPER_API) {
+            match Msg::parse(&line) {
+                Msg::Up { api, iface, mode, channel, ble, .. } => {
+                    self.iface = iface;
+                    self.mode = Some(mode);
+                    self.channel = channel;
+                    if api < HELPER_API {
                         eprintln!("The installed airdrop-helper is older than this client, so newer speed and stability \
                                    settings are not active. Reinstall it (see `airdrop doctor`).");
                     }
+                    let borrow = mode == LinkMode::Borrow;
                     if !self.quiet {
-                        let ble = if msg["ble"].as_bool() == Some(true) { " + BLE" } else { "" };
-                        eprintln!("AWDL up on {} ({} mode, channel {}{ble}).", self.iface, self.mode, self.channel);
-                        if self.mode == "shared" {
-                            eprintln!("Your Wi-Fi stays connected.");
-                        } else {
+                        let ble = if ble { " + BLE" } else { "" };
+                        eprintln!("AWDL up on {} ({} mode, channel {}{ble}).", self.iface, mode.as_str(), self.channel);
+                        if borrow {
                             eprintln!("Wi-Fi is paused for this session and reconnects when AirDrop stops (if it does not: airdrop recover).");
+                        } else {
+                            eprintln!("Your Wi-Fi stays connected.");
                         }
                     }
                     crate::events::emit("session", serde_json::json!({
-                        "phase": "up", "mode": self.mode, "channel": self.channel, "wifi_paused": self.mode == "borrow",
+                        "phase": "up", "mode": mode.as_str(), "channel": self.channel.to_string(), "wifi_paused": borrow,
                     }));
                     self.watcher = Some(tokio::spawn(watch_helper(lines, fail_tx, prefer_tx)));
                     return Ok(());
                 }
-                "error" => return Err(LinkError::Failed(if text.is_empty() { "AWDL helper failed".into() } else { text })),
-                "notice" if self.quiet => {}
-                "notice" | "warning" | "fallback" | "log" => {
-                    eprintln!("{text}");
-                    if matches!(msg["state"].as_str(), Some("notice" | "warning")) {
-                        crate::events::emit(msg["state"].as_str().unwrap_or("notice"), serde_json::json!({ "message": text }));
-                    }
+                Msg::Error { message, code } => {
+                    let message = if message.is_empty() { "AWDL helper failed".to_string() } else { message };
+                    return Err(match code {
+                        Some(ErrorCode::Busy) => LinkError::Failed(Failure { message, code: "busy" }),
+                        _ => LinkError::from(message),
+                    });
                 }
-                _ => {} // inject_check, down
+                Msg::Notice { .. } if self.quiet => {}
+                Msg::Notice { message } => {
+                    eprintln!("{message}");
+                    crate::events::emit("notice", serde_json::json!({ "message": message }));
+                }
+                Msg::Warning { message } => {
+                    eprintln!("{message}");
+                    crate::events::emit("warning", serde_json::json!({ "message": message }));
+                }
+                Msg::Fallback { message } => eprintln!("{message}"),
+                // A plain text line from the helper (not JSON): show it.
+                Msg::Other(text) if !text.starts_with('{') && !text.is_empty() => eprintln!("{text}"),
+                _ => {} // inject_check, down, states a newer helper added
             }
         }
     }
@@ -356,18 +373,18 @@ impl Link {
                 _ => crate::verbose!("the helper's output did not end"),
             }
         }
-        let wifi = self.mode == "borrow";
+        let wifi = self.mode == Some(LinkMode::Borrow);
         crate::events::emit("session", serde_json::json!({ "phase": "down", "wifi_restored": wifi && waited.is_ok() }));
         match waited {
             Err(_) => {
                 eprintln!("AWDL helper did not stop in time.");
                 crate::events::error("link", "The AirDrop helper did not stop in time; Wi-Fi may still be paused");
             }
-            Ok(_) if self.mode.is_empty() => {} // it never came up: nothing to undo
+            Ok(_) if self.mode.is_none() => {} // it never came up: nothing to undo
             // Killed or crashed before its teardown: Wi-Fi is still paused, OWL may still run.
             Ok(_) if !down => self.recover_after_crash().await,
             Ok(_) if self.quiet => {}
-            Ok(_) if self.mode == "borrow" => eprintln!("AWDL stopped, Wi-Fi restored."),
+            Ok(_) if self.mode == Some(LinkMode::Borrow) => eprintln!("AWDL stopped, Wi-Fi restored."),
             Ok(_) => eprintln!("AWDL stopped."),
         }
     }
@@ -376,7 +393,7 @@ impl Link {
         eprintln!("The AWDL helper stopped without cleaning up; undoing its session (authentication may be required)...");
         match recover(&self.wifi_iface).await {
             Ok(steps) if steps.is_empty() => eprintln!("Nothing was left to undo."),
-            Ok(_) if self.mode == "borrow" => eprintln!("AWDL stopped, Wi-Fi restored."),
+            Ok(_) if self.mode == Some(LinkMode::Borrow) => eprintln!("AWDL stopped, Wi-Fi restored."),
             Ok(_) => eprintln!("AWDL stopped."),
             Err(e) => {
                 eprintln!("Could not undo it ({e}). Run `airdrop recover` to get Wi-Fi back.");
@@ -393,27 +410,23 @@ async fn watch_helper(mut lines: tokio::io::Lines<BufReader<ChildStdout>>, fail:
     let mut down = false;
     loop {
         match lines.next_line().await {
-            Ok(Some(line)) => {
-                let msg = status(&line);
-                let text = msg["message"].as_str().unwrap_or_default().to_string();
-                match msg["state"].as_str() {
-                    Some("error") => {
-                        eprintln!("AWDL: {text}");
-                        let _ = fail.send(Some(text));
-                    }
-                    Some("warning") => {
-                        eprintln!("AWDL: {text}");
-                        crate::events::emit("warning", serde_json::json!({ "message": text }));
-                    }
-                    Some("prefer") => {
-                        let _ = prefer.send(msg["channel"].as_u64().and_then(|c| u32::try_from(c).ok()));
-                    }
-                    Some("down") => down = true,
-                    _ => {}
+            Ok(Some(line)) => match Msg::parse(&line) {
+                Msg::Error { message, .. } => {
+                    eprintln!("AWDL: {message}");
+                    let _ = fail.send(Some(message));
                 }
-            }
+                Msg::Warning { message } => {
+                    eprintln!("AWDL: {message}");
+                    crate::events::emit("warning", serde_json::json!({ "message": message }));
+                }
+                Msg::Prefer { channel } => {
+                    let _ = prefer.send(Some(channel));
+                }
+                Msg::Down => down = true,
+                _ => {}
+            },
             _ => {
-                let _ = fail.send(Some("the AWDL helper stopped".into()));
+                let _ = fail.send(Some(HELPER_GONE.into()));
                 return down;
             }
         }

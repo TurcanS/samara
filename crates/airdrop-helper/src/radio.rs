@@ -16,11 +16,6 @@ pub const ACT_IFACE: &str = "awdlact";
 /// Hidden P2P-GO that holds the radio's only active channel context in borrow mode.
 pub const GO_IFACE: &str = "awdlgo";
 pub const GO_SSID: &str = "DIRECT-ad";
-pub const AWDL_CHANNELS: [u32; 4] = [6, 36, 44, 149];
-/// Channels the borrow GO may sit on: the social channels, and 36.
-/// 36 is not a social channel: it is for an iPhone joined to a network on 36, which gives the
-/// social channels 2 of 16 slots and its own channel 7 (EXPERIMENTS C-2, E2.11).
-pub const GO_CHANNELS: [u32; 4] = [6, 36, 44, 149];
 
 /// Random locally administered unicast MAC.
 pub fn random_go_mac() -> std::io::Result<[u8; 6]> {
@@ -57,9 +52,10 @@ pub fn beacon_head(mac: &[u8; 6], channel: u32) -> Vec<u8> {
 
 /// The part of the beacon after the TIM that says how wide the network runs: HT Capabilities
 /// and HT Operation, and at 80 MHz VHT Capabilities and VHT Operation, with what OWL
-/// advertises in AWDL (2 streams, short GI, no beamforming). Without them the MT7921 firmware
-/// sends to a station of this GO at 20 MHz whatever the station can do (E-TXAGG, 2026-11-16).
-pub fn beacon_tail(channel: u32, width: Width) -> Vec<u8> {
+/// advertises in AWDL (2 streams, short GI, no beamforming, the A-MPDU length exponent OWL
+/// claims). Without them the MT7921 firmware sends to a station of this GO at 20 MHz whatever
+/// the station can do (E-TXAGG, 2026-11-16).
+pub fn beacon_tail(channel: u32, width: Width, vht_ampdu_exp: u32) -> Vec<u8> {
     let mut b = Vec::new();
     if matches!(width, Width::NoHt) {
         return b;
@@ -76,9 +72,12 @@ pub fn beacon_tail(channel: u32, width: Width) -> Vec<u8> {
     b.extend([61, 22, channel as u8, if above { 0x05 } else { 0x07 }]);
     b.extend([0u8; 20]);
     if let Width::Vht80 { center } = width {
-        // VHT Capabilities as in OWL's TLV 0x11: RX LDPC, short GI 80, A-MPDU exponent 3;
+        // VHT Capabilities as in OWL's TLV 0x11: RX LDPC, short GI 80, OWL's A-MPDU exponent;
         // MCS 0-9 on 2 streams both ways.
-        b.extend([191, 12, 0x30, 0x00, 0x80, 0x01, 0xfa, 0xff, 0x00, 0x00, 0xfa, 0xff, 0x00, 0x00]);
+        let cap = 0x0000_0030u32 | ((vht_ampdu_exp & 7) << 23);
+        b.extend([191, 12]);
+        b.extend(cap.to_le_bytes());
+        b.extend([0xfa, 0xff, 0x00, 0x00, 0xfa, 0xff, 0x00, 0x00]);
         // VHT Operation: 80 MHz around the centre channel, basic set MCS 0-7 on one stream.
         let centre = sys::channel_of_freq(center).unwrap_or(0) as u8;
         b.extend([192, 5, 1, centre, 0, 0xfc, 0xff]);
@@ -115,7 +114,7 @@ pub fn bring_up(name: &str, mac: &[u8; 6]) -> io::Result<()> {
 /// Create the hidden GO and start it beaconing on `channel`; returns its MAC.
 /// `fast` retries the start while a scan still holds the radio instead of waiting first.
 /// Centre of the 80 MHz block a 5 GHz channel belongs to (only the blocks AWDL uses).
-fn vht80_center(channel: u32) -> Option<u32> {
+pub fn vht80_center(channel: u32) -> Option<u32> {
     match channel {
         36 | 40 | 44 | 48 => Some(sys::freq_of_channel(42)),
         149 | 153 | 157 | 161 => Some(sys::freq_of_channel(155)),
@@ -126,7 +125,9 @@ fn vht80_center(channel: u32) -> Option<u32> {
 /// Start the hidden GO that holds the radio on `channel`. Returns its MAC and whether it
 /// runs at 80 MHz: only then may OWL advertise VHT (the iPhone would send 80 MHz frames
 /// a 40 MHz radio cannot receive).
-pub fn start_go(nl: &mut Nl80211, wiphy: u32, channel: u32, narrow: bool, vht80: bool, fast: bool, full_beacon: bool) -> Result<([u8; 6], bool), String> {
+/// `beacon`: the GO's beacon also carries HT/VHT Capabilities and Operation, its VHT caps with
+/// this A-MPDU length exponent (`Profile::full_beacon`).
+pub fn start_go(nl: &mut Nl80211, wiphy: u32, channel: u32, narrow: bool, vht80: bool, fast: bool, beacon: Option<u32>) -> Result<([u8; 6], bool), String> {
     let freq = sys::freq_of_channel(channel);
     // A new address per session, on purpose. One address per boot was tried on 2026-11-16: the
     // iPhone then stopped asking for a Block Ack session after a few sessions (none in a 3-minute
@@ -147,13 +148,13 @@ pub fn start_go(nl: &mut Nl80211, wiphy: u32, channel: u32, narrow: bool, vht80:
     let head = beacon_head(&mac, channel);
     let attempts = if fast { 6 } else { 1 };
     for attempt in 1..=attempts {
-        let tail = if full_beacon { beacon_tail(channel, width) } else { vec![] };
+        let tail = beacon.map_or_else(Vec::new, |exp| beacon_tail(channel, width, exp));
         let mut result = nl.start_ap(GO_IFACE, GO_SSID, freq, width, &head, &tail);
         if let (Err(e), Width::Vht80 { .. }) = (&result, width) {
             // Refused at 80 MHz (regulatory rules, driver): 40 MHz still works. Tried at once,
             // so a busy radio (which refuses both) is told apart from a refused width.
             let refused = e.to_string();
-            let tail = if full_beacon { beacon_tail(channel, Width::Ht40Plus) } else { vec![] };
+            let tail = beacon.map_or_else(Vec::new, |exp| beacon_tail(channel, Width::Ht40Plus, exp));
             result = nl.start_ap(GO_IFACE, GO_SSID, freq, Width::Ht40Plus, &head, &tail);
             if result.is_ok() {
                 log(&format!("borrow: 80 MHz refused on channel {channel} ({refused}): 40 MHz"));

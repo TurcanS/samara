@@ -19,6 +19,23 @@ pub enum Cmd {
     Probe(IfaceArg),
     /// Print the helper API level (no privileges needed).
     Api,
+    /// What `up` with these flags would do on this machine, as JSON: driver profile, station
+    /// entries, GO beacon, OWL command line. Changes nothing and needs no root; `--root` reads
+    /// the facts from a fixture tree instead of `/` (the QA tests).
+    #[command(hide = true)]
+    Plan(Box<PlanArgs>),
+}
+
+#[derive(Args)]
+pub struct PlanArgs {
+    /// Read /sys (and `modinfo`'s answers, as `modinfo/<module>.srcversion`) under this directory.
+    #[arg(long, default_value = "/")]
+    pub root: std::path::PathBuf,
+    /// The OWL binary whose options count (default: the installed one).
+    #[arg(long)]
+    pub owl: Option<String>,
+    #[command(flatten)]
+    pub up: Up,
 }
 
 #[derive(Args)]
@@ -67,7 +84,7 @@ pub struct Up {
     pub iface: String,
     #[arg(long, value_enum, default_value = "shared")]
     pub mode: Mode,
-    #[arg(long, default_value = "auto", value_parser = ["auto", "6", "36", "44", "149"])]
+    #[arg(long, default_value = "auto", value_parser = channel)]
     pub channel: String,
     #[arg(long)]
     pub ble: bool,
@@ -160,6 +177,15 @@ pub struct Up {
 fn iface_name(s: &str) -> Result<String, String> {
     let ok = (1..=15).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if ok { Ok(s.to_string()) } else { Err("invalid interface name".into()) }
+}
+
+/// `auto` or one of `airdrop_link::channel::AWDL`.
+fn channel(s: &str) -> Result<String, String> {
+    if s == "auto" || s.parse().is_ok_and(airdrop_link::channel::is_awdl) {
+        Ok(s.to_string())
+    } else {
+        Err(format!("use auto or one of {}", airdrop_link::channel::AWDL.map(|c| c.to_string()).join(", ")))
+    }
 }
 
 fn tx_rate(s: &str) -> Result<String, String> {

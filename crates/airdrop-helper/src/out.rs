@@ -53,7 +53,8 @@ pub fn log(msg: &str) {
     }
 }
 
-/// One JSON status line, `{"state": <state>, ...fields}`.
+/// One untyped JSON status line, `{"state": <state>, ...fields}`: only `probe`, whose fields
+/// are facts for doctor-like tools and change freely.
 pub fn emit(state: &str, fields: Value) {
     let mut obj = Map::new();
     obj.insert("state".into(), json!(state));
@@ -70,10 +71,22 @@ pub fn emit(state: &str, fields: Value) {
     }
 }
 
+/// One status line from docs/HELPER.md, typed (airdrop_link::msg).
+pub fn send(msg: &airdrop_link::msg::Msg) {
+    let line = msg.line();
+    logfile(&format!("emit {line}"));
+    if STDOUT_OK.load(Ordering::Relaxed) {
+        let mut out = std::io::stdout();
+        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+            STDOUT_OK.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn warn(message: &str) {
-    emit("warning", json!({ "message": message }));
+    send(&airdrop_link::msg::Msg::Warning { message: message.into() });
 }
 
 pub fn notice(message: &str) {
-    emit("notice", json!({ "message": message }));
+    send(&airdrop_link::msg::Msg::Notice { message: message.into() });
 }

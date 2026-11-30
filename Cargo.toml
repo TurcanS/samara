@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/airdrop", "crates/airdrop-helper", "crates/airdrop-proto"]
+members = ["crates/airdrop", "crates/airdrop-helper", "crates/airdrop-link", "crates/airdrop-proto"]
 
 [workspace.package]
 version = "0.2.0"

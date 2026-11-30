@@ -21,19 +21,21 @@ use crate::args::{BleVersion, Mode, RadioLayout, Up};
 use crate::ble::{self, Advertiser};
 use crate::nl80211::{Nl80211, ScanEvents};
 use crate::nm::{self, Nm, Paused};
-use crate::out::{emit, log, notice, warn};
+use crate::out::{self, log, notice, warn};
 use crate::owl::{self, Owl};
-use crate::radio::{self, ACT_IFACE, AWDL_CHANNELS, AWDL_IFACE, GO_CHANNELS, GO_IFACE, MON_IFACE};
+use crate::radio::{self, ACT_IFACE, AWDL_IFACE, GO_IFACE, MON_IFACE};
 use crate::sys::{self, DEBUGFS};
+use airdrop_link::channel;
+use airdrop_link::driver::{Profile, Stations};
+use airdrop_link::msg::{self, Msg};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const HELPER_API: u32 = 11;
+pub use airdrop_link::HELPER_API;
 pub const STATE_FILE: &str = "/run/airdrop-helper.state";
 
 /// Set by the SIGTERM handler; checked between steps and while waiting.
@@ -231,11 +233,9 @@ pub fn recover(iface: &str) {
             d.pm.entry(format!("{dir}/{knob}")).or_insert(1);
         }
     }
-    if let Some(param) = owl::agg_param() {
-        d.pm.entry(param.to_string()).or_insert(0); // E-TXAGG: off outside a session
-        if let Some(bw) = owl::agg_bw_param() {
-            d.pm.entry(bw).or_insert(0);
-        }
+    // E-TXAGG: the driver's session parameters are off outside a session.
+    for (param, value) in Profile::read(std::path::Path::new("/"), iface).session_params() {
+        d.pm.entry(param).or_insert(value);
     }
     let state = Nm::connect().and_then(|nm| nm.device_state(iface)).ok();
     if state == Some(nm::STATE_UNMANAGED) {
@@ -251,7 +251,7 @@ pub fn recover(iface: &str) {
     }
     let steps = restore(&d);
     State::clear();
-    emit("recovered", json!({ "steps": steps }));
+    out::send(&Msg::Recovered { steps });
 }
 
 fn link_is_up(iface: &str) -> bool {
@@ -312,10 +312,12 @@ pub struct Session<'a> {
     vht80: bool,
     /// The channel AWDL runs on, once up.
     channel: u32,
-    /// The channel a peer would rather meet on, and for how many checks in a row.
-    prefer_seen: Option<(u32, u32)>,
-    prefer_sent: Option<u32>,
-    no_peer_since: Option<Instant>,
+    /// What the Wi-Fi driver needs, read once.
+    profile: Profile,
+    /// OWL, found and read before anything changes.
+    owl_binary: Option<owl::Binary>,
+    /// Borrow mode: whether a peer would be better met elsewhere, and when we last checked.
+    hint: Option<(channel::Hint, Instant)>,
     /// OWL's log, read as it grows (peers and their channel sequences).
     peer_log: owl::PeerLog,
 }
@@ -344,9 +346,9 @@ impl<'a> Session<'a> {
             timing: Timing::new(),
             vht80: false,
             channel: 0,
-            prefer_seen: None,
-            prefer_sent: None,
-            no_peer_since: None,
+            profile: Profile::read(std::path::Path::new("/"), &args.iface),
+            owl_binary: None,
+            hint: None,
             peer_log: owl::PeerLog::default(),
         })
     }
@@ -459,7 +461,7 @@ impl<'a> Session<'a> {
         let mac = sys::mac_of(vif).or_else(|| sys::mac_of(&self.args.iface)).and_then(|m| sys::parse_mac(&m));
         let ok = mac.and_then(|m| radio::injection_works(vif, MON_IFACE, &m));
         let kernel = sys::kernel_release();
-        emit("inject_check", json!({ "ok": ok, "kernel": kernel }));
+        out::send(&Msg::InjectCheck { ok, kernel: kernel.clone() });
         if ok == Some(false) {
             // A warning, not an error: a false alarm must not stop a session that works.
             warn(&format!("injection looks broken on kernel {kernel}: frames sent on {vif} (channel {channel}) are \
@@ -468,36 +470,31 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// E-TXAGG (`--tx-agg`): switch the driver's Block Ack handling for AWDL peers on and
-    /// name the interface OWL registers them on. The old value goes into the state file with
-    /// the power-saving knobs, so teardown and `recover` put it back. None (with one warning)
-    /// when this session cannot do it; OWL then sends as before.
-    /// Returns the interface and whether OWL must not ask for Block Ack (`-g` instead of `-G`).
-    /// `always`: without the client asking (`--tx-agg`), for drivers that need the station entry and
-    /// the parameter in every session (rtw89: injected frames must not start mac80211's own session).
-    fn tx_agg(&mut self, always: bool) -> Option<(String, bool)> {
-        if !self.args.tx_agg && !always {
-            return None;
-        }
+    /// Borrow mode: how peers become stations of the GO (the driver profile decides; `--tx-agg`
+    /// asks for aggregated sending, `--tx-sta` forces plain station entries). For Block Ack the
+    /// driver's `awdl_ba` is switched on for the session; its old value goes into the state file
+    /// with the power-saving knobs, so teardown and `recover` put it back. None when this session
+    /// cannot do it (with one warning if it was asked for); OWL then sends single frames.
+    fn stations(&mut self) -> Option<Stations> {
+        let a = self.args;
         if !self.borrow || !sys::iface_exists(GO_IFACE) {
-            warn("--tx-agg needs borrow mode (the stations live on its access-point interface); sending without aggregation");
-            return None;
-        }
-        if !owl::agg_driver_loaded() {
-            // The client asks for it on every send (API 11): not having the build is normal.
-            let (family, driver) = crate::driver::Family::of(&self.args.iface);
-            if family.needs_station() {
-                log(&format!("tx-agg: {driver}: peers become stations of the access point, single frames without Block Ack"));
-                return Some((GO_IFACE.to_string(), true));
-            }
-            if driver == owl::MT7921_DRIVER {
-                log("tx-agg: the loaded mt7921e has no awdl_ba parameter (scripts/mt7921-ratefix.sh load); sending single frames");
-            } else {
-                log(&format!("tx-agg: aggregated sending needs the patched mt7921e; driver {driver} sends single frames"));
+            if a.tx_sta {
+                warn("--tx-sta needs borrow mode (the stations live on its access-point interface)");
+            } else if a.tx_agg {
+                warn("--tx-agg needs borrow mode (the stations live on its access-point interface); sending without aggregation");
             }
             return None;
         }
-        let path = owl::agg_param().map(str::to_string)?;
+        let (plan, why) = self.profile.stations(a.tx_agg, a.tx_sta);
+        if let Some(why) = why {
+            log(&why);
+        }
+        match plan {
+            Stations::None => return None,
+            Stations::Plain => return Some(plan),
+            Stations::BlockAck => {}
+        }
+        let path = self.profile.agg_param.clone()?;
         let old = std::fs::read_to_string(&path).is_ok_and(|v| matches!(v.trim(), "Y" | "y" | "1"));
         if let Err(e) = sys::write_str(&path, "1") {
             warn(&format!("--tx-agg: cannot switch {path} on ({e}); sending without aggregation"));
@@ -506,8 +503,8 @@ impl<'a> Session<'a> {
         self.record(|s| {
             s.pm.entry(path).or_insert(i64::from(old));
         });
-        if let Some(bw) = self.args.tx_agg_bw {
-            let path = owl::agg_bw_param().unwrap_or_default();
+        if let Some(bw) = a.tx_agg_bw {
+            let path = self.profile.bw_param.clone().unwrap_or_default();
             match sys::read_int(&path) {
                 Some(old) => {
                     self.record(|s| {
@@ -520,18 +517,7 @@ impl<'a> Session<'a> {
                 None => warn("--tx-agg-bw: this driver build has no awdl_bw parameter; the firmware picks the width"),
             }
         }
-        Some((GO_IFACE.to_string(), false))
-    }
-
-    /// `--tx-sta`, and every borrow session on a driver that `needs_station()`: the GO's interface
-    /// for OWL's `-g`, or None (with a warning) outside borrow mode.
-    fn tx_sta(&self) -> Option<(String, bool)> {
-        if !self.borrow || !sys::iface_exists(GO_IFACE) {
-            warn("--tx-sta needs borrow mode (the stations live on its access-point interface)");
-            return None;
-        }
-        log("stations: peers become stations of the access point, without Block Ack (OWL -g)");
-        Some((GO_IFACE.to_string(), true))
+        Some(Stations::BlockAck)
     }
 
     /// What the stations looked like at the end of an E-TXAGG session, for the log: rates and
@@ -574,45 +560,24 @@ impl<'a> Session<'a> {
 
     fn start_owl(&mut self, vif: &str, channel: u32) -> Result<()> {
         self.check_injection(vif, channel);
-        let path = owl::find()
-            .ok_or_else(|| format!("OWL not found (expected root-owned binary in {})", sys::OWL_PATHS.join(", ")))?;
-        let binary = io(owl::Binary::open(path))?;
-        let a = self.args;
-        // rtw89 holds injected frames to a peer without a station entry: every borrow session
-        // registers its peers there (send 0.2 -> 5.5 MB/s, receive 0.56 -> 20.5 MB/s, 2026-11-22).
-        // With our rtw89 build (`awdl_ba`), every borrow session uses the aggregating path (send
-        // and receive alike: the parameter also stops mac80211's own Block Ack attempts).
-        let (family, _) = crate::driver::Family::of(&a.iface);
-        let station = if a.tx_sta || (self.borrow && family.needs_station() && !owl::agg_driver_loaded()) {
-            self.tx_sta()
-        } else {
-            self.tx_agg(self.borrow && family.needs_station())
-        };
-        let sta_no_ba = station.as_ref().is_some_and(|s| s.1);
-        let sta_iface = station.map(|s| s.0);
-        let settings = owl::Settings {
-            vif: vif.to_string(),
+        let stations = self.stations();
+        let binary = self.owl_binary.as_ref().ok_or("OWL was not read before the session started")?;
+        let launch = owl::Launch {
+            args: self.args,
+            vif,
             channel,
             borrow: self.borrow,
-            intersect: a.intersect,
-            static_seq: a.static_seq,
-            dps_single_band: a.dps_single_band,
-            dps_infra_channel: a.dps_infra_channel,
-            narrow: a.narrow,
             vht80: self.vht80,
-            vht_ampdu_exp: a.vht_ampdu_exp,
-            realtime: a.realtime,
-            tx_rate: a.tx_rate.clone(),
-            ampdu: a.ampdu,
-            no_ampdu: a.no_ampdu,
-            presence: a.presence,
-            election_metric: a.election_metric,
-            sta_iface,
-            sta_no_ba,
-            ba_probe: a.ba_probe,
-            verbose: a.verbose,
+            driver: &self.profile.driver,
+            ht_rates: self.profile.ht_rates(),
+            rate_notice: self.profile.borrow_notice(),
+            stations: stations.map(|s| (GO_IFACE, s)),
         };
-        let owl = Owl::start(&owl::command_line(&binary, &settings), self.quick())?;
+        let cmd = owl::command_line(binary, &launch);
+        cmd.log.iter().for_each(|l| log(l));
+        cmd.notices.iter().for_each(|n| notice(n));
+        cmd.warnings.iter().for_each(|w| warn(w));
+        let owl = Owl::start(&cmd.argv, self.quick())?;
         let pid = owl.pid();
         self.owl = Some(owl);
         self.record(|s| s.owl_pid = Some(pid));
@@ -692,9 +657,9 @@ impl<'a> Session<'a> {
         let iface = &self.args.iface;
         let ap = ap_channel
             .ok_or_else(|| format!("{iface} is not connected to Wi-Fi; shared mode borrows its channel (connect to Wi-Fi first)"))?;
-        if !AWDL_CHANNELS.contains(&ap) {
+        if !channel::is_awdl(ap) {
             return Err(format!("your Wi-Fi is on channel {ap}; AirDrop can share it only on {} (change the router's channel)",
-                AWDL_CHANNELS.map(|c| c.to_string()).join(", ")).into());
+                channel::AWDL.map(|c| c.to_string()).join(", ")).into());
         }
         if let Ok(requested) = self.args.channel.parse::<u32>()
             && requested != ap {
@@ -714,8 +679,8 @@ impl<'a> Session<'a> {
 
     /// What must hold before Wi-Fi is paused, so a refusal costs the user nothing.
     fn borrow_preflight(&mut self, wiphy: u32, channel: u32) -> Result<()> {
-        if !GO_CHANNELS.contains(&channel) {
-            return Err(format!("borrow mode runs on channel {}", GO_CHANNELS.map(|c| c.to_string()).join(", ")).into());
+        if !channel::is_awdl(channel) {
+            return Err(format!("borrow mode runs on channel {}", channel::AWDL.map(|c| c.to_string()).join(", ")).into());
         }
         if sys::iface_exists(GO_IFACE) {
             return Err(format!("{GO_IFACE} already exists (run: airdrop recover)").into());
@@ -799,11 +764,12 @@ impl<'a> Session<'a> {
         }
         self.record(|s| s.go = true);
         let quick = self.quick();
-        let vht80 = !self.args.ht40 && (self.args.vht80 || (149..=161).contains(&channel));
+        let vht80 = wants_vht80(self.args, channel);
         // HT/VHT elements in the GO beacon: the firmware sends to stations at 20 MHz without them.
-        let full_beacon = owl::agg_driver_loaded()
-            && (self.args.tx_agg || crate::driver::Family::of(&self.args.iface).0.needs_station());
-        let (mac, wide80) = radio::start_go(&mut self.nl, wiphy, channel, self.args.narrow, vht80, quick, full_beacon)?;
+        // Its VHT caps claim the A-MPDU size OWL claims in AWDL.
+        let beacon = self.profile.full_beacon(self.args.tx_agg)
+            .then(|| self.owl_binary.as_ref().map_or(7, |b| b.vht_ampdu_exp(self.args)));
+        let (mac, wide80) = radio::start_go(&mut self.nl, wiphy, channel, self.args.narrow, vht80, quick, beacon)?;
         self.vht80 = wide80;
         self.record(|s| s.go_mac = Some(radio::mac_string(&mac)));
         self.timing.mark("access point up");
@@ -879,6 +845,10 @@ impl<'a> Session<'a> {
         let phy = sys::phy_of(&a.iface).ok_or_else(|| format!("{} is not a wireless interface", a.iface))?;
         let wiphy = sys::phy_index(&phy).ok_or("cannot read the phy index")?;
         self.timing = Timing::new();
+        // OWL is read before anything changes: a missing one costs the user nothing.
+        let path = owl::find()
+            .ok_or_else(|| format!("OWL not found (expected root-owned binary in {})", airdrop_link::OWL_PATHS.join(", ")))?;
+        self.owl_binary = Some(io(owl::Binary::open(path))?);
         self.touched = true;
         if let Some(stale) = State::load() {
             log("found state from a previous session, restoring it first");
@@ -890,10 +860,8 @@ impl<'a> Session<'a> {
         let ap_channel = self.nl.interface(&a.iface).ok().and_then(|i| i.freq).and_then(sys::channel_of_freq);
         self.interrupted()?;
         let channel = if self.borrow {
-            // Default 149: a sending iPhone on 5 GHz Wi-Fi keeps its AirDrop data path on the
-            // 5 GHz social channel (46 slots on 149 vs 28 on ch 6), and 11.5 MB completed there
-            // in 17.6 s vs resets on ch 6 (E0.11 run 8). --channel 6 for a 2.4 GHz-infra iPhone.
-            self.borrow(&phy, wiphy, a.channel.parse().unwrap_or(149))?
+            // channel::HOME unless asked: --channel 6 for a 2.4 GHz-infra iPhone.
+            self.borrow(&phy, wiphy, a.channel.parse().unwrap_or(channel::HOME))?
         } else {
             self.shared(&phy, wiphy, ap_channel)?
         };
@@ -909,11 +877,14 @@ impl<'a> Session<'a> {
         }
         self.timing.mark("resolved, ble");
         self.timing.report("up");
-        emit("up", json!({
-            "api": HELPER_API, "iface": AWDL_IFACE, "mode": if self.borrow { "borrow" } else { "shared" },
-            "channel": channel, "ble": self.state.ble, "active": self.state.vifs.iter().any(|v| v == ACT_IFACE),
-            "wifi_channel": ap_channel, "second_channel": null,
-        }));
+        if self.borrow {
+            self.hint = Some((channel::Hint::new(channel), Instant::now()));
+        }
+        out::send(&Msg::Up {
+            api: HELPER_API, iface: AWDL_IFACE.into(), mode: if self.borrow { msg::Mode::Borrow } else { msg::Mode::Shared },
+            channel, ble: self.state.ble, active: self.state.vifs.iter().any(|v| v == ACT_IFACE),
+            wifi_channel: ap_channel, second_channel: None,
+        });
         Ok(())
     }
 
@@ -939,43 +910,16 @@ impl<'a> Session<'a> {
     }
 
     /// Tell the client when a peer would be better met on another channel (EXPERIMENTS C-2,
-    /// E2.11). An iPhone joined to a 5 GHz network on 36 gives a social channel 2 of its 16
-    /// slots and its own channel 7, and mostly does not answer us on the social one. The
-    /// client decides whether to move; this only reports, once per channel, after the same
-    /// answer on two checks in a row (a transfer on our channel changes the peer's sequence
-    /// to mostly ours, which ends the wish by itself).
+    /// E2.11): what OWL knows about the peers goes to `channel::Hint`, which decides; the
+    /// client decides whether to move.
     fn channel_hint(&mut self) {
-        const HOME: u32 = 149;
+        let Some((hint, last)) = &mut self.hint else { return };
         let view = self.peer_log.view();
-        let count = |seq: &[u32], c: u32| seq.iter().filter(|&&s| s == c).count();
-        let mut want = None;
-        if view.present {
-            self.no_peer_since = None;
-            if let Some(seq) = &view.sequence {
-                let ours = count(seq, self.channel);
-                want = GO_CHANNELS.iter().copied().filter(|&c| c != self.channel)
-                    .map(|c| (count(seq, c), c)).filter(|&(n, _)| n >= 4 && n > ours).max().map(|(_, c)| c);
-            }
-        } else if self.channel != HOME {
-            // Off the social channel we cannot hear an iPhone that is not on this network.
-            let since = *self.no_peer_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= Duration::from_secs(15) {
-                want = Some(HOME);
-            }
-        }
-        let Some(c) = want else {
-            self.prefer_seen = None;
-            return;
-        };
-        let n = match self.prefer_seen {
-            Some((seen, n)) if seen == c => n + 1,
-            _ => 1,
-        };
-        self.prefer_seen = Some((c, n));
-        if n >= 2 && self.prefer_sent != Some(c) {
-            self.prefer_sent = Some(c);
+        let since = last.elapsed();
+        *last = Instant::now();
+        if let Some(c) = hint.check(since, view.present, view.sequence.as_deref()) {
             log(&format!("channel hint: a peer is better met on channel {c} (we are on {})", self.channel));
-            emit("prefer", json!({ "channel": c }));
+            out::send(&Msg::Prefer { channel: c });
         }
     }
 
@@ -986,7 +930,7 @@ impl<'a> Session<'a> {
         let mut next_check = Instant::now() + Duration::from_secs(2);
         while !TERMINATE.load(Ordering::Relaxed) {
             if let Some(reason) = self.owl.as_mut().and_then(Owl::died) {
-                emit("error", json!({ "message": reason }));
+                out::send(&Msg::error(reason));
                 return false;
             }
             if stdin_closed(1000) {
@@ -1002,7 +946,7 @@ impl<'a> Session<'a> {
                         now_mac.unwrap_or_default(), self.borrow_mac.clone().unwrap_or_default()));
                 }
                 if self.nl.associated(iface).unwrap_or(false) {
-                    emit("error", json!({ "message": "Wi-Fi reconnected while AirDrop had the radio; stopping AirDrop (Wi-Fi stays connected)" }));
+                    out::send(&Msg::error("Wi-Fi reconnected while AirDrop had the radio; stopping AirDrop (Wi-Fi stays connected)"));
                     return false;
                 }
                 self.channel_hint();
@@ -1025,4 +969,10 @@ fn stdin_closed(ms: i32) -> bool {
         return unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) } == 0;
     }
     pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+/// The GO runs at 80 MHz and OWL advertises VHT: on channels 149-161 unless `--ht40`, and on
+/// 36-48 with `--vht80` (E-VHT80, 2026-11-14). `radio::start_go` falls back to 40 MHz if refused.
+pub fn wants_vht80(a: &Up, channel: u32) -> bool {
+    !a.ht40 && (a.vht80 || (149..=161).contains(&channel))
 }

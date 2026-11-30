@@ -8,8 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 pub const DEBUGFS: &str = "/sys/kernel/debug";
-pub const OWL_PATHS: [&str; 4] =
-    ["/usr/lib/airdrop/owl", "/usr/local/lib/airdrop/owl", "/usr/local/bin/owl", "/usr/bin/owl"];
+pub use airdrop_link::OWL_PATHS;
 
 pub fn iface_exists(name: &str) -> bool {
     fs::metadata(format!("/sys/class/net/{name}")).is_ok()
@@ -18,13 +17,6 @@ pub fn iface_exists(name: &str) -> bool {
 /// `phy1` for `wlan0`, from sysfs (the index changes between boots).
 pub fn phy_of(iface: &str) -> Option<String> {
     let link = fs::read_link(format!("/sys/class/net/{iface}/phy80211")).ok()?;
-    Some(link.file_name()?.to_string_lossy().into_owned())
-}
-
-/// The kernel driver bound to an interface's device (`mt7921e`, `rtw89_8852be`, `iwlwifi`, ...).
-/// Monitor and GO interfaces share the device of the station interface.
-pub fn driver_of(iface: &str) -> Option<String> {
-    let link = fs::read_link(format!("/sys/class/net/{iface}/device/driver")).ok()?;
     Some(link.file_name()?.to_string_lossy().into_owned())
 }
 
@@ -58,22 +50,7 @@ pub fn kernel_release() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
-pub fn channel_of_freq(freq: u32) -> Option<u32> {
-    match freq {
-        2412..=2472 => Some((freq - 2407) / 5),
-        2484 => Some(14),
-        5000..=5895 => Some((freq - 5000) / 5),
-        _ => None,
-    }
-}
-
-pub fn freq_of_channel(channel: u32) -> u32 {
-    if channel <= 14 {
-        2407 + 5 * channel
-    } else {
-        5000 + 5 * channel
-    }
-}
+pub use airdrop_link::channel::{freq as freq_of_channel, of_freq as channel_of_freq};
 
 // ---- link ioctls (replace `ip link set`) ----
 

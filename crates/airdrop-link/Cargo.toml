@@ -1,0 +1,15 @@
+[package]
+name = "airdrop-link"
+description = "Samara: what the AirDrop client and its root helper share: the helper's messages, channels, OWL paths and the Wi-Fi driver profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

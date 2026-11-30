@@ -6,7 +6,6 @@ use crate::util::{expand_user, home, hex, random_bytes};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const AWDL_CHANNELS: [u32; 4] = [6, 36, 44, 149];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -48,8 +47,9 @@ impl Channel {
             return Ok(Self::Auto);
         }
         match s.parse::<u32>() {
-            Ok(c) if AWDL_CHANNELS.contains(&c) => Ok(Self::Fixed(c)),
-            _ => Err(format!("channel must be auto or one of 6, 36, 44, 149, got {s:?}")),
+            Ok(c) if airdrop_link::channel::is_awdl(c) => Ok(Self::Fixed(c)),
+            _ => Err(format!("channel must be auto or one of {}, got {s:?}",
+                             airdrop_link::channel::AWDL.map(|c| c.to_string()).join(", "))),
         }
     }
 }

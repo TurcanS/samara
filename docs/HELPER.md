@@ -11,7 +11,12 @@ pkexec airdrop-helper up --iface wlan0 [--mode shared|borrow] [--channel auto|6|
 pkexec airdrop-helper recover --iface wlan0
 pkexec airdrop-helper probe --iface wlan0
 airdrop-helper api                         # Rust only: prints the API level, no root needed
+airdrop-helper plan --iface wlan0 [up flags] [--root DIR] [--owl PATH]   # what `up` would do, as JSON; no root, changes nothing
 ```
+
+The messages below are typed in `crates/airdrop-link/src/msg.rs`, which both the helper and the client use;
+neither spells a key by hand. The client runs the helper through pkexec, or through `$AIRDROP_PKEXEC` if set
+(the QA suite runs a scripted helper that way; it runs as the user and gains nothing).
 
 - **stdin carries no commands.** The helper lives exactly as long as the client's end of its stdin pipe: EOF
   (client exited, crashed or was killed) starts teardown. Bytes written to it are read and dropped.
@@ -27,7 +32,7 @@ airdrop-helper api                         # Rust only: prints the API level, no
 | `prefer` | `channel` | Borrow mode, since 2026-11-16 (no API bump: older clients ignore it): a peer would be better met on this channel (at least 4 of its 16 slots and more than on ours, on two checks 2 s apart), or 149 after 15 s without a peer off 149. Sent once per channel; the client decides whether to restart there |
 | `inject_check` | `ok` (true/false/null), `kernel` | Do injected frames leave the driver |
 | `up` | `api`, `iface` (`awdl0`), `mode`, `channel`, `ble`, `active`, `wifi_channel`, `second_channel` | AWDL is running |
-| `error` | `message` | Bring-up failed, or OWL died / Wi-Fi reconnected while running. Teardown follows |
+| `error` | `message`, `code` (optional; `busy` since 2026-11-30: another session holds the lock) | Bring-up failed, or OWL died / Wi-Fi reconnected while running. Teardown follows. Clients map `code` to their own error codes and fall back to the words for older helpers |
 | `down` | | Teardown finished (last line of `up`) |
 | `recovered` | `steps` | Reply of `recover`: names of the restore steps that ran |
 | `probe` | `iface`, `phy`, `owl`, `channel`, `monitor` (+ Rust: `api`, `no_ir`, `associated`, `nm_state`, `connection`, `ht_driver`) | Read-only facts |
@@ -146,3 +151,19 @@ The level is reported in `up` (`api`); the client warns when it is lower than it
 | 11 (same number) | 2026-11-22 | Realtek rtw89: stations for every borrow session (`-g`, or `-G` + `awdl_ba` with our build); `auto-ht` on every driver but a non-HT mt7921e. The helper decides from the driver; the client is unchanged. Send 0.2 → 5.5 (stock) → 40.5 MB/s (build), receive 0.56 → 20.5 → 25.2 MB/s |
 | 11 (same number) | 2026-11-16 | Borrow mode also accepts channel **36** (an iPhone joined to a network on 36 mostly does not answer on 149; EXPERIMENTS C-2); `prefer` message |
 | 11 (same number) | 2026-11-30 | Monitor vifs get MTU 1600, so an OWL from the 2026-11-30 patch runs awdl0 at MTU 1500 (the iPhone's; 1450 before). Hidden `--vht-ampdu-exp 0-7` (OWL `-E`, default 7). Channel check reads OWL's log incrementally. Client unchanged; not yet on the radio (EXPERIMENTS "Code pass 2026-11-30") |
+| 11 (same number) | 2026-11-30 | Architecture pass: messages, channels, API level and the Wi-Fi driver profile live in `crates/airdrop-link` (shared with the client); `error` may carry `code: busy`; hidden `plan` subcommand; the GO beacon's VHT caps claim OWL's A-MPDU exponent; OWL is read before anything changes (a missing OWL now fails before Wi-Fi is paused). OWL command lines unchanged |
+
+## 6. OWL log lines the helper reads
+
+The channel hint (`channel::Hint`) learns about peers from `/run/airdrop-owl.log`, read as it grows
+(`owl::PeerLog`). These lines are a contract with our OWL patch; change both together:
+
+| Line (after `HH:MM:SS LEVEL: `) | Written by |
+|---|---|
+| `add peer <mac> (<name>)` | `src/peers.c` (`awdl_peer_add`) |
+| `remove peer <mac> (<name>)` | `src/peers.c` (timeout and removal) |
+| `peer <mac> (<name>) changed channel sequence to c1,...,c16` | `src/rx.c` (`awdl_handle_chanseq_tlv`, debug level) |
+
+A message counts only when it starts with one of these, and a sequence is read from the end of its line:
+`<name>` is the peer's own AWDL hostname (control characters become `?` since 2026-11-30).
+

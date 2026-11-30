@@ -1061,3 +1061,172 @@ def test_shell_gets_clear_errors_for_bad_picks(homes, tmp_path):
         code, err = tx.close()
         rx.close()
     assert code == 0 and not tx.bad, err
+
+
+# ---- the radio session's decisions, without a radio -------------------------------------------
+#
+# `airdrop-helper plan` answers what `up` would do on a machine: the Wi-Fi driver's profile, how
+# peers become stations of the hidden access point, the GO's beacon, OWL's command line. It reads
+# /sys under --root, so each test builds the /sys of a laptop with one card and driver build.
+
+HELPER = Path(os.environ["AIRDROP_HELPER_BIN"]) if os.environ.get("AIRDROP_HELPER_BIN") else _BUILT.parent / "airdrop-helper"
+
+# Every option our OWL patch adds, by the usage string the helper looks for.
+_OWL_USAGE = [b"-P wants 500..60000", b"DPS: single band", b"HT caps: 40 MHz", b"VHT caps: 80 MHz", b"-E wants 0..7",
+              b"real-time bit set", b"DPS: infra channel", b"auto / auto-ht", b"-r wants", b"Block Ack: accepting",
+              b"-p wants 1..100", b"Block Ack probe: asking", b"stations without Block Ack", b"stations: peers we send to",
+              b"-M wants 1..1000"]
+
+
+def _laptop(tmp: Path, driver: str, module: str | None = None, loaded: str | None = None, on_disk: str | None = None,
+            params: tuple[str, ...] = ()) -> Path:
+    """A /sys with wlan0 bound to `driver`; `module` (default: the driver) loaded with srcversion
+    `loaded` and these parameters; `on_disk`: what modinfo says the installed module is."""
+    root = tmp / f"root-{driver}-{len(list(tmp.iterdir()))}"
+    drivers = root / "sys/bus/pci/drivers" / driver
+    drivers.mkdir(parents=True)
+    dev = root / "sys/class/net/wlan0/device"
+    dev.mkdir(parents=True)
+    (dev / "driver").symlink_to(drivers)
+    mod = root / "sys/module" / (module or driver)
+    if loaded:
+        mod.mkdir(parents=True, exist_ok=True)
+        (mod / "srcversion").write_text(loaded + "\n")
+    for p in params:
+        (mod / "parameters").mkdir(parents=True, exist_ok=True)
+        (mod / "parameters" / p).write_text("0\n")
+    if on_disk:
+        (root / "modinfo").mkdir()
+        (root / "modinfo" / f"{module or driver}.srcversion").write_text(on_disk + "\n")
+    return root
+
+
+def plan(tmp: Path, root: Path, *flags: str, owl_usage: list[bytes] = _OWL_USAGE) -> dict:
+    owl = tmp / "owl"
+    owl.write_bytes(b"\0".join([b"OWL"] + owl_usage))
+    r = subprocess.run([str(HELPER), "plan", "--root", str(root), "--owl", str(owl), "--iface", "wlan0", *flags],
+                       capture_output=True, text=True, timeout=10)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = json.loads(r.stdout)
+    out["argv"] = " ".join(out["owl"]["argv"][1:])
+    return out
+
+
+def test_mediatek_with_our_driver_build_sends_aggregated_and_receives_as_before(tmp_path):
+    root = _laptop(tmp_path, "mt7921e", loaded="879D8C53AAAAAAAAAAAAAAA", on_disk="11E475D5AAAAAAAAAAAAAAA",
+                   params=("awdl_ba", "awdl_bw"))
+    send = plan(tmp_path, root, "--mode", "borrow", "--tx-agg")
+    assert send["stations"] == "block_ack" and "-G awdlgo" in send["argv"]
+    assert send["full_beacon"] and send["beacon_vht_ampdu_exp"] == 7
+    assert "-r auto-ht" in send["argv"] and "-V" in send["argv"].split()
+    assert send["profile"]["agg_param"] == "/sys/module/mt7921e/parameters/awdl_ba"
+    receive = plan(tmp_path, root, "--mode", "borrow")
+    assert receive["stations"] == "none" and "-G" not in receive["argv"] and not receive["full_beacon"]
+
+
+def test_mediatek_stock_driver_sends_slowly_and_says_so(tmp_path):
+    root = _laptop(tmp_path, "mt7921e", loaded="11E475D5AAAAAAAAAAAAAAA", on_disk="11E475D5AAAAAAAAAAAAAAA")
+    p = plan(tmp_path, root, "--mode", "borrow", "--tx-agg")
+    assert "-r auto " in p["argv"] + " " and p["stations"] == "none"
+    assert any("stock Wi-Fi driver" in n for n in p["owl"]["notices"])
+    assert "no awdl_ba" in p["stations_why"]
+
+
+def test_mediatek_ht_build_without_aggregation_keeps_ht_rates(tmp_path):
+    root = _laptop(tmp_path, "mt7921e", loaded="199C7E82F589E3F103CBEC5", on_disk="11E475D5AAAAAAAAAAAAAAA")
+    p = plan(tmp_path, root, "--mode", "borrow", "--tx-agg")
+    assert "-r auto-ht" in p["argv"] and p["stations"] == "none" and not p["owl"]["notices"]
+
+
+def test_realtek_stock_driver_registers_the_iphone_without_block_ack(tmp_path):
+    root = _laptop(tmp_path, "rtw89_8852be")
+    for flags in (["--mode", "borrow"], ["--mode", "borrow", "--tx-agg"]):
+        p = plan(tmp_path, root, *flags)
+        assert p["stations"] == "plain" and "-g awdlgo" in p["argv"] and "-G" not in p["argv"]
+        assert "-r auto-ht" in p["argv"] and not p["full_beacon"]
+
+
+def test_realtek_with_our_build_aggregates_every_session_with_a_full_beacon(tmp_path):
+    root = _laptop(tmp_path, "rtw89_8852be", module="rtw89_core", loaded="X", params=("awdl_ba",))
+    p = plan(tmp_path, root, "--mode", "borrow")
+    assert p["stations"] == "block_ack" and "-G awdlgo" in p["argv"] and p["full_beacon"]
+    exp3 = plan(tmp_path, root, "--mode", "borrow", "--vht-ampdu-exp", "3")
+    assert "-E 3" in exp3["argv"] and exp3["beacon_vht_ampdu_exp"] == 3
+
+
+def test_other_cards_get_ht_rates_and_single_frames(tmp_path):
+    root = _laptop(tmp_path, "iwlwifi")
+    p = plan(tmp_path, root, "--mode", "borrow", "--tx-agg")
+    assert p["stations"] == "none" and "-r auto-ht" in p["argv"] and "iwlwifi" in p["stations_why"]
+
+
+def test_an_older_owl_gets_only_the_options_it_knows(tmp_path):
+    root = _laptop(tmp_path, "rtw89_8852be", module="rtw89_core", loaded="X", params=("awdl_ba",))
+    old = [u for u in _OWL_USAGE if u not in (b"-E wants 0..7", b"stations: peers we send to")]
+    p = plan(tmp_path, root, "--mode", "borrow", "--vht-ampdu-exp", "5", owl_usage=old)
+    assert "-E" not in p["argv"].split() and "-G" not in p["argv"].split()
+    assert p["beacon_vht_ampdu_exp"] == 3  # what an OWL without -E claims
+    assert any("no -G" in w for w in p["owl"]["warnings"]) and any("no -E" in w for w in p["owl"]["warnings"])
+
+
+def test_shared_mode_never_registers_stations(tmp_path):
+    root = _laptop(tmp_path, "rtw89_8852be")
+    p = plan(tmp_path, root, "--mode", "shared", "--channel", "36", "--tx-agg")
+    assert p["stations"] == "none" and p["mode"] == "shared" and "-H" not in p["argv"].split()
+
+
+# ---- the client's link, with a scripted helper ----------------------------------------------
+#
+# AIRDROP_PKEXEC stands in for pkexec and AIRDROP_HELPER names the helper: a script that says
+# what a real helper would, so the client's handling of a failed start is checked as a shell sees it.
+
+_FAKE_HELPER = """#!/usr/bin/env python3
+# HELPER_API = 11
+import json, os, sys
+for line in json.loads(os.environ.get("FAKE_HELPER_LINES", "[]")):
+    print(json.dumps(line), flush=True)
+sys.exit(int(os.environ.get("FAKE_HELPER_EXIT", "1")))
+"""
+
+
+def _scripted_link(tmp: Path, lines: list[dict], pkexec_exit: int | None = None) -> dict:
+    helper = tmp / "fake-helper"
+    helper.write_text(_FAKE_HELPER)
+    helper.chmod(0o755)
+    pkexec = tmp / "fake-pkexec"
+    pkexec.write_text("#!/bin/sh\nexec \"$@\"\n" if pkexec_exit is None else f"#!/bin/sh\nexit {pkexec_exit}\n")
+    pkexec.chmod(0o755)
+    return {"AIRDROP_PKEXEC": str(pkexec), "AIRDROP_HELPER": str(helper), "FAKE_HELPER_LINES": json.dumps(lines)}
+
+
+def _find_with_link(home: Path, env: dict) -> tuple[int, dict, str]:
+    cli = JsonCli(home, CLI, "find", "-t", "1", env=env)
+    error = cli.wait("error", timeout=15)  # stdin stays open: its end means "stop" to a --json command
+    code = cli.proc.wait(timeout=15)
+    return code, error, cli.proc.stderr.read()
+
+
+def test_shell_hears_busy_when_another_session_holds_the_radio(homes, tmp_path):
+    env = _scripted_link(tmp_path, [{"state": "error", "code": "busy",
+                                     "message": "another AirDrop session is running (stop it first)"}])
+    code, error, err = _find_with_link(homes[0], env)
+    assert code == 1 and error["code"] == "busy" and "another AirDrop session" in err
+
+
+def test_shell_hears_busy_from_a_helper_that_says_so_only_in_words(homes, tmp_path):
+    env = _scripted_link(tmp_path, [{"state": "error", "message": "another AirDrop session is running (stop it first)"}])
+    code, error, _ = _find_with_link(homes[0], env)
+    assert code == 1 and error["code"] == "busy"
+
+
+def test_shell_hears_auth_when_the_password_prompt_is_cancelled(homes, tmp_path):
+    env = _scripted_link(tmp_path, [], pkexec_exit=126)
+    code, error, _ = _find_with_link(homes[0], env)
+    assert code == 1 and error["code"] == "auth"
+
+
+def test_shell_hears_link_when_the_radio_cannot_start(homes, tmp_path):
+    env = _scripted_link(tmp_path, [{"state": "notice", "message": "Wi-Fi 'Home' is paused"},
+                                    {"state": "error", "message": "channel 149 is No-IR in the current regulatory domain"}])
+    code, error, err = _find_with_link(homes[0], env)
+    assert code == 1 and error["code"] == "link" and "No-IR" in error["message"] and "Wi-Fi 'Home' is paused" in err

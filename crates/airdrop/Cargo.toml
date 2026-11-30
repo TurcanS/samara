@@ -12,6 +12,7 @@ name = "airdrop"
 path = "src/main.rs"
 
 [dependencies]
+airdrop-link = { path = "../airdrop-link" }
 airdrop-proto = { path = "../airdrop-proto" }
 base64 = "0.23"
 bytes = "1"

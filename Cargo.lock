@@ -12,6 +12,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "airdrop"
 version = "0.2.0"
 dependencies = [
+ "airdrop-link",
  "airdrop-proto",
  "base64",
  "bytes",
@@ -33,11 +34,20 @@ dependencies = [
 name = "airdrop-helper"
 version = "0.2.0"
 dependencies = [
+ "airdrop-link",
  "clap",
  "libc",
  "serde",
  "serde_json",
  "zbus",
+]
+
+[[package]]
+name = "airdrop-link"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

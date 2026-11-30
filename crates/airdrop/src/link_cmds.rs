@@ -25,16 +25,26 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-/// A link error as an exit code (or the stop it was).
+/// A link that did not come up, reported once (text and `--json` event); its exit code, or
+/// the stop it was.
 fn link_failed(e: LinkError) -> Result<i32, Interrupted> {
     match e {
         LinkError::Interrupted => Err(Interrupted),
-        LinkError::Failed(m) => {
-            eprintln!("AWDL: {m}");
-            crate::events::error(crate::events::link_code(&m), &m);
+        LinkError::Failed(f) => {
+            eprintln!("AWDL: {}", f.message);
+            crate::events::error(f.code, &f.message);
             Ok(1)
         }
     }
+}
+
+/// A link that went away mid-session, reported once. The helper's own reason was already
+/// printed as it arrived (`link::watch_helper`); only its silent exit is said here.
+fn link_lost(reason: &str) {
+    if reason == link::HELPER_GONE {
+        eprintln!("AWDL: {reason}");
+    }
+    crate::events::error("link", reason);
 }
 
 // ---- search (find, send) -------------------------------------------------------------
@@ -46,7 +56,8 @@ fn link_failed(e: LinkError) -> Result<i32, Interrupted> {
 struct Stats {
     radio_peers: HashSet<Ipv6Addr>,
     answered: usize,
-    channel: String,
+    /// The channel searched (None without a link).
+    channel: Option<u32>,
 }
 
 impl Stats {
@@ -60,9 +71,10 @@ impl Stats {
                 Everyone for 10 Minutes (it switches itself off after 10 minutes, so set it again), screen on and unlocked. Then retry.",
                 if n == 1 { " is" } else { "s are" });
         }
-        let other = if self.channel == "149" { "--channel 6 if the iPhone's Wi-Fi is on 2.4 GHz or off" } else { "--mode borrow to use AirDrop's own channel 149" };
+        let home = airdrop_link::channel::HOME;
+        let other = if self.channel == Some(home) { "--channel 6 if the iPhone's Wi-Fi is on 2.4 GHz or off".to_string() } else { format!("--mode borrow to use AirDrop's own channel {home}") };
         format!("  No Apple device was heard on channel {}. On the iPhone: Wi-Fi and Bluetooth on, screen on and unlocked, AirDrop set to \
-            Everyone for 10 Minutes. If it still is not found, try {other}.", self.channel)
+            Everyone for 10 Minutes. If it still is not found, try {other}.", self.channel.map_or("?".into(), |c| c.to_string()))
     }
 }
 
@@ -160,6 +172,19 @@ fn search(link: &Link, mdns: &mut Mdns, cfg: &Config, sender: Arc<Sender>, dump:
     (rx, tasks)
 }
 
+/// What ended a piece of work run inside a session.
+enum Watched<T> {
+    Done(T),
+    /// The link went away (reported).
+    Lost,
+    /// Ctrl-C.
+    Stopped,
+}
+
+/// One AirDrop session on the radio, as every command runs it: the helper's link and mDNS on
+/// awdl0 up together (a failure taken down and reported once, `link_failed`), the command's
+/// work watched for the link going away and for Ctrl-C (`watch`), the receiver made visible
+/// the same way for `receive` and `listen` (`serve`), and closed in order.
 struct Session {
     link: Link,
     mdns: Mdns,
@@ -172,7 +197,39 @@ impl Session {
             Ok(mdns) => Ok(Self { link, mdns }),
             Err(e) => {
                 link.close().await;
-                Err(LinkError::Failed(format!("mDNS on awdl0: {e}")))
+                Err(LinkError::from(format!("mDNS on awdl0: {e}")))
+            }
+        }
+    }
+
+    /// Run `work` until it finishes, the link goes away (reported here), or, with `stop`,
+    /// Ctrl-C. Without `stop` the work handles Ctrl-C itself.
+    async fn watch<T>(&self, stop: Option<&Stop>, work: impl std::future::Future<Output = T>) -> Watched<T> {
+        tokio::select! {
+            v = work => Watched::Done(v),
+            reason = self.link.failed() => {
+                link_lost(&reason);
+                Watched::Lost
+            }
+            () = async { match stop { Some(s) => s.wait().await, None => std::future::pending().await } } => Watched::Stopped,
+        }
+    }
+
+    /// Be visible as a receiver on this link: the TLS server on `port` (0 = any) and our mDNS
+    /// record. A failure (the port taken) is reported here, and None returned.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve(&mut self, cfg: &Config, settings: &Settings, prompter: &Prompter, acceptor: &SslAcceptor,
+                   dump: Option<Arc<Dump>>, port: u16) -> Option<(Receiver, u16)> {
+        let addr = scoped(self.link.address, port, &self.link.iface);
+        match Receiver::start(addr, cfg.clone(), settings.clone(), prompter.clone(), acceptor.clone(), dump).await {
+            Ok((rx, port)) => {
+                self.mdns.register(&cfg.service_id, port, self.link.address, txt_flags()).await;
+                Some((rx, port))
+            }
+            Err(e) => {
+                eprintln!("cannot listen on [{}%{}]:{}: {e}", self.link.address, self.link.iface, addr.port());
+                crate::events::error("start", &format!("cannot listen on port {}: {e}", addr.port()));
+                None
             }
         }
     }
@@ -203,33 +260,31 @@ pub async fn find(cfg: Config, stop: &Stop, dump: Option<PathBuf>, timeout: f64)
         Ok(s) => s,
         Err(e) => return link_failed(e),
     };
-    let stats = Arc::new(Mutex::new(Stats { channel: s.link.channel.clone(), ..Stats::default() }));
+    let stats = Arc::new(Mutex::new(Stats { channel: Some(s.link.channel), ..Stats::default() }));
     let (mut peers, mut tasks) = search(&s.link, &mut s.mdns, &cfg, sender, dump, stats.clone());
     let mut found = 0;
-    let end = tokio::time::sleep(Duration::from_secs_f64(timeout.max(0.0)));
-    tokio::pin!(end);
-    let outcome = loop {
-        tokio::select! {
-            Some(seen) = peers.recv() => {
-                let Seen::Found(p) = seen else { continue };
-                found += 1;
-                let state = if p.available() { "available" } else { "contacts only (not reachable)" };
-                crate::say!("{}\t{}\t{state}\t[{}]:{}", p.name.as_deref().map_or("(unnamed)".into(), clean),
-                    p.model.as_deref().map_or("-".into(), clean), p.host(), p.addr.port());
+    let outcome = s.watch(Some(stop), async {
+        let end = tokio::time::sleep(Duration::from_secs_f64(timeout.max(0.0)));
+        tokio::pin!(end);
+        loop {
+            tokio::select! {
+                Some(seen) = peers.recv() => {
+                    let Seen::Found(p) = seen else { continue };
+                    found += 1;
+                    let state = if p.available() { "available" } else { "contacts only (not reachable)" };
+                    crate::say!("{}\t{}\t{state}\t[{}]:{}", p.name.as_deref().map_or("(unnamed)".into(), clean),
+                        p.model.as_deref().map_or("-".into(), clean), p.host(), p.addr.port());
+                }
+                () = &mut end => break,
             }
-            () = &mut end => break Ok(()),
-            reason = s.link.failed() => break Err(reason),
-            () = stop.wait() => break Ok(()),
         }
-    };
+    }).await;
     tasks.abort_all();
     s.close().await;
-    if stop.requested() {
-        return Err(Interrupted);
-    }
-    if let Err(reason) = outcome {
-        eprintln!("AWDL: {reason}");
-        return Ok(1);
+    match outcome {
+        Watched::Stopped => return Err(Interrupted),
+        Watched::Lost => return Ok(1),
+        Watched::Done(()) => {}
     }
     if found == 0 {
         eprintln!("No devices found.");
@@ -250,60 +305,57 @@ pub async fn send(cfg: Config, stop: &Stop, sender: Sender, what: What, receiver
         Ok(s) => s,
         Err(e) => return link_failed(e),
     };
-    let stats = Arc::new(Mutex::new(Stats { channel: s.link.channel.clone(), ..Stats::default() }));
+    let stats = Arc::new(Mutex::new(Stats { channel: Some(s.link.channel), ..Stats::default() }));
     let (mut found, mut tasks) = search(&s.link, &mut s.mdns, &cfg, sender.clone(), sender.dump.clone(), stats.clone());
     let mut listed: Vec<Peer> = vec![];
     let mut hidden: HashSet<String> = HashSet::new();
-    let end = tokio::time::sleep(Duration::from_secs_f64(timeout.max(0.0)));
-    tokio::pin!(end);
     let mut lines = if want.is_none() { Some(stdin_lines().lock().await) } else { None };
     // The timeout bounds only the search; the transfer runs with the link still up.
-    let chosen: Result<Option<Peer>, String> = loop {
-        tokio::select! {
-            Some(seen) = found.recv() => {
-                let Seen::Found(p) = seen else { continue };
-                if !p.available() {
-                    if hidden.insert(p.host()) {
-                        eprintln!("  found {} at [{}], but it is not accepting from everyone: on the iPhone set AirDrop to \
-                                   'Everyone for 10 Minutes' (it switches itself off after 10 minutes)",
-                                  p.model.as_deref().map_or("a device".into(), clean), p.host());
+    let chosen = s.watch(Some(stop), async {
+        let end = tokio::time::sleep(Duration::from_secs_f64(timeout.max(0.0)));
+        tokio::pin!(end);
+        loop {
+            tokio::select! {
+                Some(seen) = found.recv() => {
+                    let Seen::Found(p) = seen else { continue };
+                    if !p.available() {
+                        if hidden.insert(p.host()) {
+                            eprintln!("  found {} at [{}], but it is not accepting from everyone: on the iPhone set AirDrop to \
+                                       'Everyone for 10 Minutes' (it switches itself off after 10 minutes)",
+                                      p.model.as_deref().map_or("a device".into(), clean), p.host());
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                match &want {
-                    Some(w) if p.name.as_deref().is_some_and(|n| n.to_lowercase().contains(w.as_str())) => break Ok(Some(p)),
-                    Some(_) => {}
-                    None => {
-                        listed.push(p);
-                        let p = listed.last().expect("just pushed");
-                        // The "type a number" line has scrolled away under the bring-up by now.
-                        eprintln!("  [{n}] {} ({})   <- type {n} and press Enter to send", p.label(),
-                                  p.model.as_deref().map_or("unknown".into(), clean), n = listed.len());
+                    match &want {
+                        Some(w) if p.name.as_deref().is_some_and(|n| n.to_lowercase().contains(w.as_str())) => break Some(p),
+                        Some(_) => {}
+                        None => {
+                            listed.push(p);
+                            let p = listed.last().expect("just pushed");
+                            // The "type a number" line has scrolled away under the bring-up by now.
+                            eprintln!("  [{n}] {} ({})   <- type {n} and press Enter to send", p.label(),
+                                      p.model.as_deref().map_or("unknown".into(), clean), n = listed.len());
+                        }
                     }
                 }
-            }
-            Some(Some(line)) = async { match lines.as_mut() { Some(l) => l.recv().await, None => std::future::pending().await } } => {
-                let text = line.trim();
-                match text.parse::<usize>() {
-                    Ok(n) if (1..=listed.len()).contains(&n) => break Ok(Some(listed[n - 1].clone())),
-                    _ if !text.is_empty() => eprintln!("Type a number between 1 and {} and press Enter.", listed.len()),
-                    _ => {}
+                Some(Some(line)) = async { match lines.as_mut() { Some(l) => l.recv().await, None => std::future::pending().await } } => {
+                    let text = line.trim();
+                    match text.parse::<usize>() {
+                        Ok(n) if (1..=listed.len()).contains(&n) => break Some(listed[n - 1].clone()),
+                        _ if !text.is_empty() => eprintln!("Type a number between 1 and {} and press Enter.", listed.len()),
+                        _ => {}
+                    }
                 }
+                () = &mut end => break None,
             }
-            () = &mut end => break Ok(None),
-            reason = s.link.failed() => break Err(reason),
-            () = stop.wait() => break Ok(None),
         }
-    };
+    }).await;
     drop(lines);
     tasks.abort_all();
     let code = match chosen {
-        _ if stop.requested() => Err(Interrupted),
-        Err(reason) => {
-            eprintln!("AWDL: {reason}");
-            Ok(1)
-        }
-        Ok(None) => {
+        Watched::Stopped => Err(Interrupted),
+        Watched::Lost => Ok(1),
+        Watched::Done(None) => {
             eprintln!("{}", if want.is_some() { "No matching device found." } else { "Nothing selected." });
             let hint = stats.lock().expect("not poisoned").hint();
             if listed.is_empty() && hidden.is_empty() && !hint.is_empty() {
@@ -311,16 +363,14 @@ pub async fn send(cfg: Config, stop: &Stop, sender: Sender, what: What, receiver
             }
             Ok(EXIT_NOT_FOUND)
         }
-        Ok(Some(mut peer)) => {
-            let link = &s.link;
-            tokio::select! {
-                r = deliver(&sender, &mut peer, &what, stop) => r,
-                reason = link.failed() => {
-                    eprintln!("Send failed: AWDL stopped ({reason})");
-                    Ok(1)
-                }
+        // `deliver` handles Ctrl-C itself (a first one waits for the receiver's answer).
+        Watched::Done(Some(mut peer)) => match s.watch(None, deliver(&sender, &mut peer, &what, stop)).await {
+            Watched::Done(r) => r,
+            Watched::Lost | Watched::Stopped => {
+                eprintln!("Send failed: AWDL stopped.");
+                Ok(1)
             }
-        }
+        },
     };
     s.close().await;
     code
@@ -380,7 +430,7 @@ pub async fn send_json(cfg: Config, stop: &Stop, sender: Sender, idle: f64, fixe
                 Ok(s) => s,
                 Err(e) => return link_failed(e),
             };
-            stats.lock().expect("not poisoned").channel.clone_from(&s.link.channel);
+            stats.lock().expect("not poisoned").channel = Some(s.link.channel);
             let (mut found, search_tasks) = search(&s.link, &mut s.mdns, &cfg, sender.clone(), sender.dump.clone(), stats.clone());
             // Forward into one channel, so the fixed peer and the search look the same below.
             tasks.spawn(async move {
@@ -476,8 +526,7 @@ pub async fn send_json(cfg: Config, stop: &Stop, sender: Sender, idle: f64, fixe
                 break Ok(if sent_any || !peers.is_empty() { 0 } else { EXIT_NOT_FOUND });
             }
             reason = async { session.as_ref().expect("guarded").link.failed().await }, if session.is_some() => {
-                crate::events::error(crate::events::link_code(&reason), &reason);
-                eprintln!("AWDL: {reason}");
+                link_lost(&reason);
                 break Ok(1);
             }
             () = stop.wait(), if !done => {
@@ -520,11 +569,7 @@ fn keep_le_scan() -> tokio::task::JoinHandle<()> {
 #[allow(clippy::too_many_arguments)]
 pub async fn receive(cfg: Config, stop: &Stop, settings: Settings, prompter: Prompter, acceptor: SslAcceptor, dump: Option<Dump>,
                      port: Option<u16>, no_ble_scan: bool) -> Result<i32, Interrupted> {
-    /// A request this recent means an iPhone is talking to us where we are: stay.
-    const QUIET_BEFORE_MOVE: Duration = Duration::from_secs(8);
-    /// Not more often than this, so two iPhones in different states cannot make us flap.
-    const BETWEEN_MOVES: Duration = Duration::from_secs(20);
-    // Opt-in (`AIRDROP_CHANNEL_MOVE=1`) until a run shows it helps: the sessions it was built on
+    // When to move is `airdrop_link::channel` (`Hint` in the helper, `move_wait` here). Opt-in (`AIRDROP_CHANNEL_MOVE=1`) until a run shows it helps: the sessions it was built on
     // turned out to fail for another reason (EXPERIMENTS C-3). Never with a channel or shared
     // mode pinned by the user.
     let may_move = cfg.channel == Channel::Auto && cfg.mode != Mode::Shared && crate::util::env("AIRDROP_CHANNEL_MOVE").as_deref() == Some("1");
@@ -539,18 +584,11 @@ pub async fn receive(cfg: Config, stop: &Stop, settings: Settings, prompter: Pro
             Ok(s) => s,
             Err(e) => break link_failed(e),
         };
-        let (name, dir, service_id) = (cfg.name.clone(), cfg.download_dir.clone(), cfg.service_id.clone());
-        let addr = scoped(s.link.address, port.unwrap_or(cfg.port), &s.link.iface);
-        let (rx, port) = match Receiver::start(addr, cfg.clone(), settings.clone(), prompter.clone(), acceptor.clone(), dump.clone()).await {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("cannot listen on [{}%{}]:{}: {e}", s.link.address, s.link.iface, addr.port());
-                crate::events::error("start", &format!("cannot listen on port {}: {e}", addr.port()));
-                s.close().await;
-                break Ok(1);
-            }
+        let (name, dir) = (cfg.name.clone(), cfg.download_dir.clone());
+        let Some((rx, port)) = s.serve(&cfg, &settings, &prompter, &acceptor, dump.clone(), port.unwrap_or(cfg.port)).await else {
+            s.close().await;
+            break Ok(1);
         };
-        s.mdns.register(&service_id, port, s.link.address, txt_flags()).await;
         if !announced {
             announced = true;
             crate::say!("Visible as '{}'. Files go to {}. Press Ctrl-C to stop.", clean(&name), dir.display());
@@ -562,22 +600,18 @@ pub async fn receive(cfg: Config, stop: &Stop, settings: Settings, prompter: Pro
             Failed,
             Move(u32),
         }
-        let wanted = tokio::select! {
-            () = stop.wait() => None,
-            _ = s.link.failed() => Some(Err(())), // the helper said why ("AWDL: ...")
-            c = s.link.prefers(), if may_move => Some(Ok(c)),
+        let wanted = match s.watch(Some(stop), async {
+            if may_move { s.link.prefers().await } else { std::future::pending().await }
+        }).await {
+            Watched::Stopped => None,
+            Watched::Lost => Some(Err(())),
+            Watched::Done(c) => Some(Ok(c)),
         };
         if matches!(wanted, Some(Ok(_))) {
             // Wait for a quiet moment: never in a transfer, never right after a request.
             while !stop.requested() {
                 let activity = rx.activity();
-                let wait = if activity.busy() {
-                    Some(Duration::from_secs(2))
-                } else {
-                    let quiet = QUIET_BEFORE_MOVE.checked_sub(activity.last().elapsed());
-                    let apart = moved_at.and_then(|t| BETWEEN_MOVES.checked_sub(t.elapsed()));
-                    quiet.max(apart)
-                };
+                let wait = airdrop_link::channel::move_wait(activity.busy(), activity.last().elapsed(), moved_at.map(|t| t.elapsed()));
                 let Some(wait) = wait else { break };
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
@@ -601,13 +635,14 @@ pub async fn receive(cfg: Config, stop: &Stop, settings: Settings, prompter: Pro
                 break Ok(1);
             }
             End::Move(c) => {
-                if c == 149 {
-                    eprintln!("No iPhone left on channel {}: back to AirDrop channel 149.", s.link.channel);
+                let home = airdrop_link::channel::HOME;
+                if c == home {
+                    eprintln!("No iPhone left on channel {}: back to AirDrop channel {home}.", s.link.channel);
                 } else {
                     eprintln!("An iPhone nearby is on a Wi-Fi network on channel {c}: moving AirDrop there (a few seconds).");
                 }
                 s.close().await;
-                channel = (c != 149).then_some(c);
+                channel = (c != home).then_some(c);
                 moved_at = Some(Instant::now());
             }
         }
@@ -813,31 +848,21 @@ impl Served<'_> {
         let quiet = !crate::is_verbose();
         let mut s = match Session::up(cfg, stop, Options { ble: false, fast: true, quiet, sending: false, channel: None }).await {
             Ok(s) => s,
-            Err(LinkError::Interrupted) => return Err(Interrupted),
-            Err(LinkError::Failed(m)) => {
-                eprintln!("AWDL: {m}");
-                crate::events::error(crate::events::link_code(&m), &m);
+            Err(e) => {
+                link_failed(e)?;
                 crate::events::emit("listen", serde_json::json!({ "state": "idle" }));
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 return Ok(());
             }
         };
-        let addr = scoped(s.link.address, cfg.port, &s.link.iface);
-        let started = Receiver::start(addr, cfg.clone(), self.settings.clone(), self.prompter.clone(), self.acceptor.clone(), None).await;
-        let (rx, port) = match started {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("cannot listen on [{}%{}]:{}: {e}", s.link.address, s.link.iface, cfg.port);
-                crate::events::error("start", &format!("cannot listen on port {}: {e}", cfg.port));
-                s.close().await;
-                crate::events::emit("listen", serde_json::json!({ "state": "idle" }));
-                return Ok(());
-            }
+        let Some((rx, port)) = s.serve(cfg, self.settings, self.prompter, self.acceptor, None, cfg.port).await else {
+            s.close().await;
+            crate::events::emit("listen", serde_json::json!({ "state": "idle" }));
+            return Ok(());
         };
-        s.mdns.register(&cfg.service_id, port, s.link.address, txt_flags()).await;
         let up = Instant::now();
         crate::say!("{}  Visible as '{}' {:.1} s after the trigger ({} mode, channel {}).", clock(), clean(&cfg.name),
-                 (up - t0).as_secs_f64(), s.link.mode, s.link.channel);
+                 (up - t0).as_secs_f64(), s.link.mode.map_or("?", |m| m.as_str()), s.link.channel);
         crate::events::emit("visible", serde_json::json!({ "name": clean(&cfg.name), "dir": cfg.download_dir, "port": port }));
         let stopped = serve_until_done(&mut s, &rx, sheets, stop, up).await;
         rx.close().await;
@@ -861,7 +886,10 @@ async fn serve_until_done(s: &mut Session, rx: &Receiver, sheets: &mut Sheets, s
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(250)) => {}
             () = sheets.follow(), if !sheets.ended => {}
-            _ = s.link.failed() => return false,
+            reason = s.link.failed() => {
+                link_lost(&reason);
+                return false;
+            }
             () = stop.wait() => return true,
         }
         let now = Instant::now();
@@ -961,14 +989,15 @@ pub fn doctor(cfg: &Config) -> i32 {
     let policy = Path::new("/usr/share/polkit-1/actions/org.airdrop.helper.policy");
     row(policy.exists().then_some(true), "polkit action",
         if policy.exists() { "installed" } else { "not installed (pkexec will use the generic admin prompt)" });
-    let owl = ["/usr/lib/airdrop/owl", "/usr/local/lib/airdrop/owl", "/usr/local/bin/owl", "/usr/bin/owl"].into_iter().find(|p| Path::new(p).exists());
+    let owl = airdrop_link::OWL_PATHS.into_iter().find(|p| Path::new(p).exists());
     match owl {
         Some(owl) => {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::metadata(owl);
             let safe = meta.as_ref().is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
             row(Some(safe), "OWL", &if safe { owl.to_string() } else { format!("{owl} must be owned by root and not group/world writable") });
-            let new = std::fs::read(owl).is_ok_and(|b| b.windows(14).any(|w| w == b"auto / auto-ht"));
+            let mark = airdrop_link::OWL_AUTO_RATE_MARK;
+            let new = std::fs::read(owl).is_ok_and(|b| b.windows(mark.len()).any(|w| w == mark));
             if !new {
                 row(Some(false), "OWL version", &format!("older than this client (missing speed options). Reinstall: \
                     <source folder>/scripts/build-owl.sh --install, or reinstall the package (found: {owl})"));
@@ -991,6 +1020,7 @@ pub fn doctor(cfg: &Config) -> i32 {
             let chans = run("iw", &["phy", &phy, "channels"]);
             let country = run("iw", &["reg", "get"]).split("country ").nth(1).and_then(|r| r.split(':').next()).unwrap_or("?").to_string();
             let freq = dev.split(" MHz").next().and_then(|s| s.rsplit('(').next()).map(str::to_string);
+            let home = airdrop_link::channel::HOME;
             match (link::station_channel(iface), freq) {
                 (Some(ch), Some(freq)) => {
                     if channel_block(&chans, &freq).is_some_and(|b| b.contains("No IR")) {
@@ -999,55 +1029,23 @@ pub fn doctor(cfg: &Config) -> i32 {
                     } else {
                         row(Some(true), "regulatory domain", &format!("{country}: channel {ch} may transmit"));
                     }
-                    if ch == 149 {
-                        row(Some(true), "Wi-Fi during AirDrop", "connected on channel 149, AirDrop's own channel: Wi-Fi stays connected (shared mode)");
+                    if ch == home {
+                        row(Some(true), "Wi-Fi during AirDrop", &format!("connected on channel {home}, AirDrop's own channel: Wi-Fi stays connected (shared mode)"));
                     } else {
                         row(None, "Wi-Fi during AirDrop", &format!("connected on channel {ch}: Wi-Fi is paused while `airdrop send/receive` runs \
-                            (AirDrop needs channel 149) and reconnects afterwards. --mode shared keeps it up but only reaches an iPhone on your channel"));
+                            (AirDrop needs channel {home}) and reconnects afterwards. --mode shared keeps it up but only reaches an iPhone on your channel"));
                     }
                 }
-                _ => row(None, "Wi-Fi during AirDrop", "not connected to Wi-Fi: AirDrop runs on channel 149 (borrow mode)"),
+                _ => row(None, "Wi-Fi during AirDrop", &format!("not connected to Wi-Fi: AirDrop runs on channel {home} (borrow mode)")),
             }
-            match channel_block(&chans, "5745") {
-                Some(b) if !b.contains("No IR") && !b.contains("disabled") => row(Some(true), "channel 149", "may transmit"),
-                _ => row(Some(false), "channel 149", "not usable for transmitting in the current regulatory domain (every AirDrop frame \
+            match channel_block(&chans, &airdrop_link::channel::freq(home).to_string()) {
+                Some(b) if !b.contains("No IR") && !b.contains("disabled") => row(Some(true), &format!("channel {home}"), "may transmit"),
+                _ => row(Some(false), &format!("channel {home}"), "not usable for transmitting in the current regulatory domain (every AirDrop frame \
                     would be dropped silently). Fix: sudo iw reg set <your country, e.g. DE>"),
             }
-            let driver = std::fs::read_link(format!("/sys/class/net/{iface}/device/driver")).ok()
-                .and_then(|l| l.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-            if Path::new(&format!("/sys/kernel/debug/ieee80211/{phy}/mt76")).exists() || driver.starts_with("mt7") {
-                row(None, "MediaTek tuning", "power saving is switched off while AirDrop runs (it silently stops monitor reception on mt76 cards)");
-            }
-            if driver.starts_with("rtw89_") && Path::new("/sys/module/rtw89_core/parameters/awdl_ba").exists() {
-                row(Some(true), &format!("{driver} driver"), "AirDrop build loaded (awdl_ba): the iPhone is a client of the \
-                    hidden access point, Block Ack in AWDL's format, firmware aggregation when sending (measured 40 MB/s \
-                    to an iPhone 17). Back to stock: <source folder>/scripts/rtw89-load.sh revert, or reboot");
-            } else if driver.starts_with("rtw89_") {
-                row(None, &format!("{driver} driver"), "stock driver: each session registers the iPhone as a client of the \
-                    hidden access point (measured with an iPhone 17: send 5.5 MB/s, single frames at HT rates; receive \
-                    20.5 MB/s); aggregated sending needs our rtw89 build: <source folder>/scripts/rtw89-build.sh, then \
-                    scripts/rtw89-load.sh load");
-            } else if driver != "mt7921e" && !driver.is_empty() {
-                row(None, &format!("{driver} driver"), "sending uses HT rates (MCS 15, 40 MHz) and steps down by itself when \
-                    the iPhone stops acknowledging; single frames, no aggregation. If transfers are slow, \
-                    docs/wiki/Faster-on-your-card.md shows how to find out why");
-            }
-            if let Ok(now) = std::fs::read_to_string("/sys/module/mt7921e/srcversion").map(|s| s.trim().to_string()) {
-                let disk = run("modinfo", &["-F", "srcversion", "mt7921e"]).trim().to_string();
-                let ht = std::fs::read_to_string("/run/airdrop-mt7921-ht").is_ok_and(|s| s.trim() == now) || link::HT_DRIVER_SRCVERSIONS.contains(&now.as_str());
-                let load = "<source folder>/scripts/mt7921-ratefix.sh load";
-                if std::path::Path::new("/sys/module/mt7921e/parameters/awdl_ba").exists() {
-                    row(Some(true), "mt7921e driver", "fast build with aggregated sending loaded (measured 30 MB/s to an iPhone 17 at 80 MHz)");
-                } else if ht {
-                    row(None, "mt7921e driver", &format!("fast build loaded, without aggregated sending: about 5 MB/s to an iPhone \
-                        instead of 30. Until the next reboot: {load}"));
-                } else if !disk.is_empty() && now != disk {
-                    row(None, "mt7921e driver", &format!("rate-fixed build loaded, without the fast (HT) rates: sending tops out near 1 MB/s \
-                        instead of 5. Until the next reboot: {load}"));
-                } else {
-                    row(None, "mt7921e driver", &format!("stock module: sending to an iPhone is many times slower, and shared mode on 5 GHz \
-                        cannot transmit. Until the next reboot: {load}"));
-                }
+            // What the driver means for AirDrop: the same profile the helper runs sessions by.
+            for (ok, label, detail) in airdrop_link::driver::Profile::read(Path::new("/"), iface).doctor_rows() {
+                row(ok, &label, &detail);
             }
         }
     }

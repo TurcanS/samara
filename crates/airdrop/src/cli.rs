@@ -45,12 +45,17 @@ pub struct Global {
     #[arg(long, global = true, value_parser = ["auto", "shared", "borrow"])]
     pub mode: Option<String>,
     /// AWDL channel (auto: 149 in borrow mode; 6 for an iPhone whose Wi-Fi is on 2.4 GHz or off)
-    #[arg(long, global = true, value_parser = ["auto", "6", "36", "44", "149"])]
+    #[arg(long, global = true, value_parser = channel_arg)]
     pub channel: Option<String>,
     /// Events as JSON lines on stdout, commands as JSON lines on stdin (for a desktop shell;
     /// README "Machine interface"). Implies --no-open; with --ask, questions are answered on stdin
     #[arg(long, global = true)]
     pub json: bool,
+}
+
+/// `auto` or one of the AWDL channels (`airdrop_link::channel::AWDL`).
+fn channel_arg(s: &str) -> Result<String, String> {
+    crate::config::Channel::parse(s).map(|_| s.to_string())
 }
 
 #[derive(Clone, Copy, ValueEnum)]
