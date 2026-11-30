@@ -234,7 +234,11 @@ def owl_log(path):
     if not path.exists():
         return {}
     text = path.read_text(errors='replace')
+    # OWL since 2026-11-30: a unicast frame that finds the socket full waits for room instead of
+    # being dropped after 40 ms; the traffic lines count those waits ("socket full N").
     return {'inject_fail': text.count('unable to inject'),
+            'socket_full': sum(int(n) for n in re.findall(r'socket full (\d+)', text)),
+            'mtu': (re.findall(r'awdl0: MTU (\d+)', text) or [''])[0],
             'rate_changes': re.findall(r'unicast data rate now ([^(]+)', text),
             'rate_start': (re.findall(r'unicast data rate: ([^\n]+)', text) or [''])[0].strip(),
             'station': bool(re.search(r'station: registered|stations (without Block Ack: )?peers we send', text)),
@@ -326,7 +330,8 @@ def main():
                                                        f"{owl['rate_changes'][-1].strip()}" if owl['rate_changes'] else ''))
         print(f"  station entry: {'yes' if owl['station'] else 'no'}; Block Ack: asked {owl['ba_asked']}, "
               f"agreed {'yes' if owl['ba_agreed'] else 'no'}; peer's requests accepted {owl['ba_accepted']}")
-        print(f"  'unable to inject' (socket full, driver behind): {owl['inject_fail']}")
+        print(f"  'unable to inject' (frames dropped): {owl['inject_fail']}; waits for a full socket: "
+              f"{owl['socket_full']}; awdl0 MTU: {owl['mtu'] or '1450 (older OWL)'}")
         if owl['inject_fail'] > 100:
             hints.append('Many "unable to inject": the driver drains our frames more slowly than OWL hands them over. '
                          'Look at the bursts above for where they wait.')

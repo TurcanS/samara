@@ -94,11 +94,21 @@ pub fn add_monitor(nl: &mut Nl80211, wiphy: u32, name: &str, active: bool) -> io
     nl.new_interface(wiphy, name, crate::nl80211::IFTYPE_MONITOR, active)
 }
 
+/// MTU of the monitor vifs. AF_PACKET refuses an injected frame longer than the vif's MTU
+/// plus 14, and OWL sizes awdl0 from it (its MTU less 50, at most 1500): at the default 1500
+/// awdl0 had 1450 and TCP 1378 bytes per frame, against the 1428 an iPhone offers (MSS 1440 in
+/// every SYN-ACK). mac80211 takes up to 2304 (`maxmtu`, EXPERIMENTS "A-MSDU on send").
+pub const VIF_MTU: i32 = 1600;
+
 /// Give a new vif its MAC and bring it up. The MAC is not optional: mac80211 sends an
 /// injected frame through the interface whose address equals the frame's transmitter,
 /// so a vif without the GO's MAC transmits almost nothing (seen 2026-11-12).
+/// The MTU is best effort: a driver that refuses it leaves awdl0 at OWL's old 1450.
 pub fn bring_up(name: &str, mac: &[u8; 6]) -> io::Result<()> {
     sys::set_mac(name, mac)?;
+    if let Err(e) = sys::set_mtu(name, VIF_MTU) {
+        log(&format!("{name}: MTU {VIF_MTU} refused ({e}); awdl0 stays at 1450"));
+    }
     sys::set_link_up(name)
 }
 

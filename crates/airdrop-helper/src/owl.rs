@@ -107,6 +107,7 @@ pub struct Settings {
     pub dps_infra_channel: bool,
     pub narrow: bool,
     pub vht80: bool,
+    pub vht_ampdu_exp: Option<u32>,
     pub realtime: bool,
     pub tx_rate: Option<String>,
     pub ampdu: bool,
@@ -198,6 +199,14 @@ pub fn command_line(owl: &Binary, s: &Settings) -> Vec<String> {
     // VHT caps in TLV 0x11, only while the GO runs at 80 MHz (borrow default on 149-161 since E-VHT80).
     let vht80 = s.vht80 && ht40;
     flag(owl, &mut cmd, b"VHT caps: 80 MHz", "-V", vht80, vht80);
+    // The A-MPDU size those caps allow the iPhone: OWL's own default (7) unless asked.
+    if let Some(exp) = s.vht_ampdu_exp.filter(|_| vht80) {
+        if owl.has(b"-E wants 0..7") {
+            cmd.extend(["-E".into(), exp.to_string()]);
+        } else {
+            warn("the installed OWL has no -E: rebuild and reinstall it");
+        }
+    }
     // Real-time DPS bit: +45% airtime, 1.5% -> 2.2% duty, 17.6 s -> 14.3 s on 11.5 MB (E2.10).
     flag(owl, &mut cmd, b"real-time bit set", "-R", s.realtime || s.borrow, s.realtime);
     if (s.dps_infra_channel || s.borrow) && owl.has(b"DPS: infra channel") {
@@ -262,38 +271,72 @@ pub struct PeerView {
     pub sequence: Option<Vec<u32>>,
 }
 
-pub fn peer_view() -> PeerView {
-    parse_peer_view(&std::fs::read_to_string(OWL_LOG).unwrap_or_default())
+/// Follows OWL's log as it grows, so the 2-second channel check reads only what is new (it
+/// used to read and parse the whole file each time; with `-v` that file grows by megabytes).
+#[derive(Default)]
+pub struct PeerLog {
+    offset: u64,
+    /// The end of the file when it stopped mid-line.
+    partial: Vec<u8>,
+    /// Peers present now, each with the sequence it last announced.
+    peers: Vec<(String, Option<Vec<u32>>)>,
+    /// The peer that announced a sequence last.
+    last: Option<String>,
 }
 
-fn parse_peer_view(text: &str) -> PeerView {
-    let mut peers: Vec<(String, Option<Vec<u32>>)> = Vec::new();
-    let mut last: Option<String> = None;
-    for line in text.lines() {
+impl PeerLog {
+    pub fn view(&mut self) -> PeerView {
+        self.read_new();
+        self.current()
+    }
+
+    fn read_new(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = File::open(OWL_LOG) else { return };
+        if file.metadata().is_ok_and(|m| m.len() < self.offset) {
+            *self = Self::default(); // a new OWL started a new log
+        }
+        let mut new = Vec::new();
+        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut new).is_err() {
+            return;
+        }
+        self.offset += new.len() as u64;
+        self.partial.extend_from_slice(&new);
+        let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') else { return };
+        let complete: Vec<u8> = self.partial.drain(..=end).collect();
+        for line in String::from_utf8_lossy(&complete).lines() {
+            self.feed(line);
+        }
+    }
+
+    fn feed(&mut self, line: &str) {
         if let Some(rest) = line.split("remove peer ").nth(1) {
             let mac = rest.split_whitespace().next().unwrap_or_default();
-            peers.retain(|(m, _)| m != mac);
+            self.peers.retain(|(m, _)| m != mac);
         } else if let Some(rest) = line.split("add peer ").nth(1) {
             let mac = rest.split_whitespace().next().unwrap_or_default().to_string();
-            if !peers.iter().any(|(m, _)| *m == mac) {
-                peers.push((mac, None));
+            if !self.peers.iter().any(|(m, _)| *m == mac) {
+                self.peers.push((mac, None));
             }
         } else if let Some((head, seq)) = line.split_once(" changed channel sequence to ") {
             let mac = head.split("peer ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or_default().to_string();
             let seq: Vec<u32> = seq.trim().split(',').filter_map(|n| n.trim().parse().ok()).collect();
             if seq.len() != 16 {
-                continue;
+                return;
             }
-            match peers.iter_mut().find(|(m, _)| *m == mac) {
+            match self.peers.iter_mut().find(|(m, _)| *m == mac) {
                 Some(p) => p.1 = Some(seq),
-                None => peers.push((mac.clone(), Some(seq))),
+                None => self.peers.push((mac.clone(), Some(seq))),
             }
-            last = Some(mac);
+            self.last = Some(mac);
         }
     }
-    let sequence = last.and_then(|mac| peers.iter().find(|(m, _)| *m == mac).and_then(|(_, s)| s.clone()))
-        .or_else(|| peers.iter().rev().find_map(|(_, s)| s.clone()));
-    PeerView { present: !peers.is_empty(), sequence }
+
+    fn current(&self) -> PeerView {
+        let sequence = self.last.as_ref().and_then(|mac| self.peers.iter().find(|(m, _)| m == mac).and_then(|(_, s)| s.clone()))
+            .or_else(|| self.peers.iter().rev().find_map(|(_, s)| s.clone()));
+        PeerView { present: !self.peers.is_empty(), sequence }
+    }
 }
 
 fn log_tail() -> String {

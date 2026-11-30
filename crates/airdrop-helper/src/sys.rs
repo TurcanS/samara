@@ -86,6 +86,7 @@ struct IfReq {
 #[repr(C)]
 union IfReqData {
     flags: libc::c_short,
+    mtu: libc::c_int,
     hwaddr: libc::sockaddr,
     pad: [u8; 24],
 }
@@ -125,6 +126,13 @@ pub fn set_link_up(name: &str) -> io::Result<()> {
     // SAFETY: SIOCGIFFLAGS filled the `flags` member.
     unsafe { req.data.flags |= libc::IFF_UP as libc::c_short };
     ioctl(&fd, libc::SIOCSIFFLAGS, &mut req)
+}
+
+pub fn set_mtu(name: &str, mtu: i32) -> io::Result<()> {
+    let fd = ctl_socket()?;
+    let mut req = ifreq(name)?;
+    req.data.mtu = mtu;
+    ioctl(&fd, libc::SIOCSIFMTU, &mut req)
 }
 
 pub fn set_mac(name: &str, mac: &[u8; 6]) -> io::Result<()> {

@@ -1,8 +1,16 @@
 diff --git a/daemon/core.c b/daemon/core.c
-index 8b17ede..e390090 100644
+index 8b17ede..32bdfe2 100644
 --- a/daemon/core.c
 +++ b/daemon/core.c
-@@ -70,7 +70,11 @@ void wlan_device_ready(struct ev_loop *loop, ev_io *handle, int revents) {
+@@ -26,6 +26,7 @@
+ #include "tx.h"
+ #include "schedule.h"
+ 
++#include <errno.h>
+ #include <signal.h>
+ 
+ #ifdef __APPLE__
+@@ -70,7 +71,11 @@ void wlan_device_ready(struct ev_loop *loop, ev_io *handle, int revents) {
  static int poll_host_device(struct daemon_state *state) {
  	struct buf *buf = NULL;
  	int result = 0;
@@ -15,7 +23,7 @@ index 8b17ede..e390090 100644
  		buf = buf_new_owned(ETHER_MAX_LEN);
  		int len = buf_len(buf);
  		if (host_recv(&state->io, (uint8_t *) buf_data(buf), &len) < 0) {
-@@ -82,6 +86,13 @@ static int poll_host_device(struct daemon_state *state) {
+@@ -82,6 +87,13 @@ static int poll_host_device(struct daemon_state *state) {
  			READ_ETHER_ADDR(buf, ETHER_DST_OFFSET, &dst);
  			is_multicast = dst.ether_addr_octet[0] & 0x01;
  			if (is_multicast) {
@@ -29,10 +37,20 @@ index 8b17ede..e390090 100644
  				circular_buf_put(state->tx_queue_multicast, buf);
  				result |= POLL_NEW_MULTICAST;
  			} else { /* unicast */
-@@ -117,11 +128,26 @@ void awdl_receive_frame(uint8_t *user, const struct pcap_pkthdr *hdr, const uint
- 	struct buf *data_arr[MAX_NUM_AMPDU];
+@@ -110,18 +122,32 @@ void host_device_ready(struct ev_loop *loop, ev_io *handle, int revents) {
+ }
+ 
+ void awdl_receive_frame(uint8_t *user, const struct pcap_pkthdr *hdr, const uint8_t *buf) {
+-#define MAX_NUM_AMPDU 16 /* TODO lookup this constant from the standard */
+ 	struct daemon_state *state = (void *) user;
+ 	int result;
+ 	const struct buf *frame = buf_new_const(buf, hdr->caplen);
+-	struct buf *data_arr[MAX_NUM_AMPDU];
++	struct buf *data_arr[AWDL_RX_MAX_FRAMES];
  	struct buf **data = &data_arr[0];
  	result = awdl_rx(frame, &data, &state->awdl_state);
+-	if (result == RX_OK) {
+-		for (struct buf **data_start = &data_arr[0]; data_start < data; data_start++) {
 +	if (state->awdl_state.addba.pending) {
 +		/* The peer is on our channel right now (it just asked): answer at once. */
 +		uint8_t resp[128];
@@ -43,11 +61,13 @@ index 8b17ede..e390090 100644
 +			log_info("Block Ack: accepted request from %s (tid %d, window %d)", ether_ntoa(&req->peer),
 +			         (req->params >> 2) & 0xf, (req->params >> 6) & 0x3ff);
 +	}
- 	if (result == RX_OK) {
- 		for (struct buf **data_start = &data_arr[0]; data_start < data; data_start++) {
++	/* Frames made before an A-MSDU was refused part-way are freed, not sent. */
++	for (struct buf **data_start = &data_arr[0]; data_start < data; data_start++) {
++		if (result == RX_OK)
  			host_send(&state->io, buf_data(*data_start), buf_len(*data_start));
- 			buf_free(*data_start);
- 		}
+-			buf_free(*data_start);
+-		}
++		buf_free(*data_start);
 +	}
 +	/* A frame is waiting for its slot and the peer just showed it is here. */
 +	if (state->next && state->awdl_state.presence_us && result != RX_IGNORE_FROM_SELF)
@@ -56,7 +76,7 @@ index 8b17ede..e390090 100644
  	} else if (result < RX_OK) {
  		log_warn("unhandled frame (%d)", result);
  		dump_frame(state->dump, hdr, buf);
-@@ -130,8 +156,80 @@ void awdl_receive_frame(uint8_t *user, const struct pcap_pkthdr *hdr, const uint
+@@ -130,31 +156,110 @@ void awdl_receive_frame(uint8_t *user, const struct pcap_pkthdr *hdr, const uint
  	buf_free(frame);
  }
  
@@ -132,22 +152,47 @@ index 8b17ede..e390090 100644
 +	return 0;
 +}
 +
++/* `nowait`: when the socket is full, return TX_BUSY at once and leave `buf` as it was, so the
++ * caller can send the same frame again (unicast data, see awdl_send_unicast). Otherwise wait
++ * a little for room, then give up on the frame (multicast). */
  int awdl_send_data(const struct buf *buf, const struct io_state *io_state,
 -                   struct awdl_state *awdl_state, struct ieee80211_state *ieee80211_state) {
-+                   struct awdl_state *awdl_state, struct ieee80211_state *ieee80211_state, int qos_seq) {
++                   struct awdl_state *awdl_state, struct ieee80211_state *ieee80211_state, int qos_seq, int nowait) {
  	uint8_t awdl_data[65535];
  	int awdl_data_len;
  	uint16_t ethertype;
-@@ -146,7 +244,7 @@ int awdl_send_data(const struct buf *buf, const struct io_state *io_state,
- 	buf_strip(buf, ETHER_LENGTH);
+ 	struct ether_addr src, dst;
+ 	uint64_t now;
+ 	uint16_t period, slot, tu;
++	int err;
+ 
+ 	READ_BE16(buf, ETHER_ETHERTYPE_OFFSET, &ethertype);
+ 	READ_ETHER_ADDR(buf, ETHER_DST_OFFSET, &dst);
+ 	READ_ETHER_ADDR(buf, ETHER_SRC_OFFSET, &src);
+ 
+-	buf_strip(buf, ETHER_LENGTH);
++	/* The payload after the Ethernet header, read in place: the buffer stays whole for a retry. */
  	awdl_data_len = awdl_init_full_data_frame(awdl_data, &src, &dst,
- 	                                          buf_data(buf), buf_len(buf),
+-	                                          buf_data(buf), buf_len(buf),
 -	                                          awdl_state, ieee80211_state);
++	                                          buf_data(buf) + ETHER_LENGTH, buf_len(buf) - ETHER_LENGTH,
 +	                                          awdl_state, ieee80211_state, qos_seq);
  	now = clock_time_us();
  	period = awdl_sync_current_eaw(now, &awdl_state->sync) / AWDL_CHANSEQ_LENGTH;
  	slot = awdl_sync_current_eaw(now, &awdl_state->sync) % AWDL_CHANSEQ_LENGTH;
-@@ -221,8 +319,33 @@ void awdl_send_unicast(struct ev_loop *loop, ev_timer *timer, int revents) {
+ 	tu = awdl_sync_next_aw_tu(now, &awdl_state->sync);
+ 	log_trace("Send data (len %d) to %s (%u.%u.%u)", awdl_data_len,
+ 	          ether_ntoa(&dst), period, slot, tu);
++	err = nowait ? wlan_send_nowait(io_state, awdl_data, awdl_data_len) : wlan_send(io_state, awdl_data, awdl_data_len);
++	if (err == -EAGAIN)
++		return TX_BUSY;
+ 	awdl_state->stats.tx_data++;
+-	if (wlan_send(io_state, awdl_data, awdl_data_len) < 0)
++	if (err < 0)
+ 		return TX_FAIL;
+ 	return TX_OK;
+ 
+@@ -221,8 +326,44 @@ void awdl_send_unicast(struct ev_loop *loop, ev_timer *timer, int revents) {
  			state->next = NULL;
  		} else {
  			in = awdl_can_send_unicast_in(awdl_state, peer, now, AWDL_UNICAST_GUARD_TU);
@@ -170,29 +215,55 @@ index 8b17ede..e390090 100644
 +				in = awdl_station_block_ack(state, peer, now);
 +			}
 +			if (in == 0) { /* still: send now */
++				int qos = peer->is_sta && peer->ba_granted;
++				int err = awdl_send_data(state->next, &state->io, &state->awdl_state, &state->ieee80211_state,
++				                         qos ? peer->qos_seq : -1, 1);
++				if (err == TX_BUSY) {
++					/* The socket is full (the driver holds what we gave it, typically while
++					 * the peer is away). Keep the frame and send it again once there is room:
++					 * the event loop keeps running meanwhile (receive, action frames). It used
++					 * to wait up to 40 ms in wlan_send with everything else stopped and then
++					 * drop the frame: 34-110 drops per 417 MB send, each one resent by TCP. */
++					ev_timer_stop(loop, timer);
++					if (!ev_is_active(&state->ev_state.write_wlan)) {
++						awdl_state->stats.tx_busy++; /* episodes, not attempts */
++						ev_io_start(loop, &state->ev_state.write_wlan);
++					}
++					return;
++				}
 +				if (awdl_state->presence_us &&
 +				    awdl_can_send_unicast_sched_in(awdl_state, peer, now, AWDL_UNICAST_GUARD_TU) != 0)
 +					awdl_state->stats.tx_presence++;
-+				if (peer->is_sta && peer->ba_granted) {
-+					awdl_send_data(state->next, &state->io, &state->awdl_state, &state->ieee80211_state,
-+					               peer->qos_seq);
++				if (qos)
 +					peer->qos_seq = (peer->qos_seq + 1) & 0xfff;
-+				} else {
-+					awdl_send_data(state->next, &state->io, &state->awdl_state, &state->ieee80211_state, -1);
-+				}
  				buf_free(state->next);
  				state->next = NULL;
  				state->awdl_state.stats.tx_data_unicast++;
-@@ -255,7 +378,7 @@ void awdl_send_multicast(struct ev_loop *loop, ev_timer *timer, int revents) {
+@@ -243,6 +384,14 @@ void awdl_send_unicast(struct ev_loop *loop, ev_timer *timer, int revents) {
+ 	}
+ }
+ 
++/* The injection socket has room again: send the unicast frame that found it full. */
++void wlan_device_writable(struct ev_loop *loop, ev_io *handle, int revents) {
++	(void) revents;
++	struct daemon_state *state = handle->data;
++	ev_io_stop(loop, handle);
++	awdl_send_unicast(loop, &state->ev_state.tx_timer, 0);
++}
++
+ void awdl_send_multicast(struct ev_loop *loop, ev_timer *timer, int revents) {
+ 	(void) revents;
+ 	struct daemon_state *state = timer->data;
+@@ -255,7 +404,7 @@ void awdl_send_multicast(struct ev_loop *loop, ev_timer *timer, int revents) {
  		if (awdl_is_multicast_eaw(awdl_state, now) && (in == 0)) { /* we can send now */
  			void *next;
  			circular_buf_get(state->tx_queue_multicast, &next, 0);
 -			awdl_send_data((struct buf *) next, &state->io, &state->awdl_state, &state->ieee80211_state);
-+			awdl_send_data((struct buf *) next, &state->io, &state->awdl_state, &state->ieee80211_state, -1);
++			awdl_send_data((struct buf *) next, &state->io, &state->awdl_state, &state->ieee80211_state, -1, 0);
  			buf_free(next);
  			state->awdl_state.stats.tx_data_multicast++;
  		} else { /* try later */
-@@ -294,12 +417,19 @@ void awdl_switch_channel(struct ev_loop *loop, ev_timer *timer, int revents) {
+@@ -294,12 +443,19 @@ void awdl_switch_channel(struct ev_loop *loop, ev_timer *timer, int revents) {
  
  	if (chan_num_new && (chan_num_new != chan_num_old)) {
  		log_debug("switch channel to %d (slot %d)", chan_num_new, slot);
@@ -217,7 +288,7 @@ index 8b17ede..e390090 100644
  	}
  
  	next_aw = awdl_sync_next_aw_us(now, &awdl_state->sync);
-@@ -315,6 +445,68 @@ static void awdl_neighbor_add(struct awdl_peer *p, void *_io_state) {
+@@ -315,6 +471,68 @@ static void awdl_neighbor_add(struct awdl_peer *p, void *_io_state) {
  static void awdl_neighbor_remove(struct awdl_peer *p, void *_io_state) {
  	struct io_state *io_state = _io_state;
  	neighbor_remove_rfc4291(io_state->host_ifindex, &p->addr);
@@ -286,7 +357,7 @@ index 8b17ede..e390090 100644
  }
  
  void awdl_clean_peers(struct ev_loop *loop, ev_timer *timer, int revents) {
-@@ -331,10 +523,35 @@ void awdl_clean_peers(struct ev_loop *loop, ev_timer *timer, int revents) {
+@@ -331,10 +549,36 @@ void awdl_clean_peers(struct ev_loop *loop, ev_timer *timer, int revents) {
  
  	/* TODO for now run election immediately after clean up; might consider seperate timer for this */
  	awdl_election_run(&state->awdl_state.election, &state->awdl_state.peers);
@@ -306,12 +377,13 @@ index 8b17ede..e390090 100644
 +
 +	if (s->tx_data_unicast != last.tx_data_unicast || s->rx_data != last.rx_data ||
 +	    s->rx_addba != last.rx_addba) {
-+		log_info("traffic: tx unicast %llu (acked %llu, lost %llu, %llu sent on presence), rx data %llu, "
-+		         "mcast dropped %llu, block-ack requests %llu",
++		log_info("traffic: tx unicast %llu (acked %llu, lost %llu, %llu sent on presence, socket full %llu), "
++		         "rx data %llu, mcast dropped %llu, block-ack requests %llu",
 +		         (unsigned long long) (s->tx_data_unicast - last.tx_data_unicast),
 +		         (unsigned long long) (s->tx_status_ok - last.tx_status_ok),
 +		         (unsigned long long) (s->tx_status_fail - last.tx_status_fail),
 +		         (unsigned long long) (s->tx_presence - last.tx_presence),
++		         (unsigned long long) (s->tx_busy - last.tx_busy),
 +		         (unsigned long long) (s->rx_data - last.rx_data),
 +		         (unsigned long long) (s->tx_data_multicast_dropped - last.tx_data_multicast_dropped),
 +		         (unsigned long long) (s->rx_addba - last.rx_addba));
@@ -322,7 +394,18 @@ index 8b17ede..e390090 100644
  void awdl_print_stats(struct ev_loop *loop, ev_signal *handle, int revents) {
  	(void) loop;
  	(void) revents; /* should always be EV_TIMER */
-@@ -429,6 +646,11 @@ void awdl_schedule(struct ev_loop *loop, struct daemon_state *state) {
+@@ -402,6 +646,10 @@ void awdl_schedule(struct ev_loop *loop, struct daemon_state *state) {
+ 	ev_io_init(&state->ev_state.read_wlan, wlan_device_ready, state->io.wlan_fd, EV_READ);
+ 	ev_io_start(loop, &state->ev_state.read_wlan);
+ 
++	/* Room in the injection socket again (started only while a unicast frame waits for it) */
++	state->ev_state.write_wlan.data = (void *) state;
++	ev_io_init(&state->ev_state.write_wlan, wlan_device_writable, state->io.wlan_fd, EV_WRITE);
++
+ 	/* Trigger frame reception from host device */
+ 	state->ev_state.read_host.data = (void *) state;
+ 	ev_io_init(&state->ev_state.read_host, host_device_ready, state->io.host_fd, EV_READ);
+@@ -429,6 +677,11 @@ void awdl_schedule(struct ev_loop *loop, struct daemon_state *state) {
  	ev_timer_init(&state->ev_state.tx_mcast_timer, awdl_send_multicast, 0, 0);
  	ev_timer_start(loop, &state->ev_state.tx_mcast_timer);
  
@@ -335,29 +418,33 @@ index 8b17ede..e390090 100644
  	state->ev_state.stats.data = (void *) state;
  	ev_signal_init(&state->ev_state.stats, awdl_print_stats, SIGSTATS);
 diff --git a/daemon/core.h b/daemon/core.h
-index 7580133..1dbd5c2 100644
+index 7580133..cdec921 100644
 --- a/daemon/core.h
 +++ b/daemon/core.h
-@@ -29,7 +29,7 @@
+@@ -29,8 +29,8 @@
  
  struct ev_state {
  	struct ev_loop *loop;
 -	ev_timer mif_timer, psf_timer, tx_timer, tx_mcast_timer, chan_timer, peer_timer;
+-	ev_io read_wlan, read_host;
 +	ev_timer mif_timer, psf_timer, tx_timer, tx_mcast_timer, chan_timer, peer_timer, traffic_timer;
- 	ev_io read_wlan, read_host;
++	ev_io read_wlan, write_wlan, read_host;
  	ev_signal stats;
  };
-@@ -67,7 +67,7 @@ void awdl_send_unicast(struct ev_loop *loop, ev_timer *timer, int revents);
+ 
+@@ -67,7 +67,9 @@ void awdl_send_unicast(struct ev_loop *loop, ev_timer *timer, int revents);
  void awdl_send_multicast(struct ev_loop *loop, ev_timer *timer, int revents);
  
  int awdl_send_data(const struct buf *buf, const struct io_state *io_state,
 -                   struct awdl_state *awdl_state, struct ieee80211_state *ieee80211_state);
-+                   struct awdl_state *awdl_state, struct ieee80211_state *ieee80211_state, int qos_seq);
++                   struct awdl_state *awdl_state, struct ieee80211_state *ieee80211_state, int qos_seq, int nowait);
++
++void wlan_device_writable(struct ev_loop *loop, ev_io *handle, int revents);
  
  void awdl_switch_channel(struct ev_loop *loop, ev_timer *handle, int revents);
  
 diff --git a/daemon/io.c b/daemon/io.c
-index 03fd7a9..010c186 100644
+index 03fd7a9..a35db49 100644
 --- a/daemon/io.c
 +++ b/daemon/io.c
 @@ -18,6 +18,7 @@
@@ -368,7 +455,45 @@ index 03fd7a9..010c186 100644
  #include <unistd.h>
  #include <string.h>
  #include <stdio.h>
-@@ -171,6 +172,19 @@ static int open_tun(char *dev, const struct ether_addr *self) {
+@@ -124,7 +125,36 @@ static int open_savefile(const char *filename, pcap_t **pcap_handle) {
+ 	return fd;
+ }
+ 
+-static int open_tun(char *dev, const struct ether_addr *self) {
++/* Bytes an injected data frame adds to the IPv6 packet it carries, rounded up: radiotap
++ * (11 at most), QoS Data header (26), LLC/SNAP (8), AWDL data header (8), FCS when the driver
++ * wants one (4) = 57, less the 14-byte Ethernet header AF_PACKET allows beyond the MTU. */
++#define AWDL_TX_OVERHEAD 50
++/* What an iPhone advertises: MSS 1440 over IPv6 on AWDL (SYN-ACK in every capture). */
++#define AWDL_MTU_MAX 1500
++/* OWL's value before: what fits under a monitor interface left at MTU 1500. */
++#define AWDL_MTU_DEFAULT 1450
++
++/* awdl0's MTU. AF_PACKET refuses a frame longer than the injection interface's MTU plus 14,
++ * so the tap may carry packets up to that less our headers (1450 under the usual 1500). The
++ * helper raises the monitor interface's MTU (mac80211 takes up to 2304), and awdl0 follows
++ * up to the 1500 an iPhone uses: 1428 bytes of TCP payload per frame instead of 1378. */
++static int awdl_mtu_for(const char *wlan, int is_file) {
++	struct ifreq ifr;
++	int s, mtu = AWDL_MTU_DEFAULT;
++
++	if (is_file || !*wlan)
++		return mtu;
++	if (strlen(wlan) >= IFNAMSIZ || (s = socket(AF_INET6, SOCK_DGRAM, 0)) < 0)
++		return mtu;
++	memset(&ifr, 0, sizeof(ifr));
++	memcpy(ifr.ifr_name, wlan, strlen(wlan));
++	if (ioctl(s, SIOCGIFMTU, &ifr) == 0 && ifr.ifr_mtu - AWDL_TX_OVERHEAD > mtu)
++		mtu = ifr.ifr_mtu - AWDL_TX_OVERHEAD;
++	close(s);
++	return mtu > AWDL_MTU_MAX ? AWDL_MTU_MAX : mtu;
++}
++
++static int open_tun(char *dev, const struct ether_addr *self, int mtu) {
+ #ifndef __APPLE__
+ 	static int one = 1;
+ 	struct ifreq ifr;
+@@ -171,6 +201,19 @@ static int open_tun(char *dev, const struct ether_addr *self) {
  
  	// Get current flags and set them
  	ioctl(s, SIOCGIFFLAGS, &ifr);
@@ -388,7 +513,43 @@ index 03fd7a9..010c186 100644
  	ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
  	if ((err = ioctl(s, SIOCSIFFLAGS, &ifr)) < 0) {
  		log_error("tun: unable to set up");
-@@ -363,6 +377,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
+@@ -178,13 +221,14 @@ static int open_tun(char *dev, const struct ether_addr *self) {
+ 		return err;
+ 	}
+ 
+-	/* Set reduced MTU */
+-	ifr.ifr_mtu = 1450; /* TODO arbitary limit to fit all headers */
++	/* Reduced MTU: our headers must fit the injection interface's (awdl_mtu_for) */
++	ifr.ifr_mtu = mtu;
+ 	if ((err = ioctl(s, SIOCSIFMTU, (void *) &ifr)) < 0) {
+ 		log_error("tun: unable to set MTU");
+ 		close(fd);
+ 		return err;
+ 	}
++	log_info("%s: MTU %d", dev, mtu);
+ 
+ 	close(s);
+ 
+@@ -222,7 +266,7 @@ static int open_tun(char *dev, const struct ether_addr *self) {
+ 			}
+ 
+ 			/* Set reduced MTU */
+-			ifr.ifr_mtu = 1450; /* TODO arbitary limit to fit all headers */
++			ifr.ifr_mtu = mtu;
+ 			if ((err = ioctl(s, SIOCSIFMTU, (caddr_t) &ifr)) < 0) {
+ 				log_error("tun: unable to set MTU");
+ 				close(fd);
+@@ -324,7 +368,8 @@ static int io_state_init_host(struct io_state *state, const char *host) {
+ 	if (strlen(host) > 0) {
+ 		strcpy(state->host_ifname, host);
+ 		/* Host interface needs to have same ether_addr, to make active (!) monitor mode work */
+-		state->host_fd = open_tun(state->host_ifname, &state->if_ether_addr);
++		state->host_fd = open_tun(state->host_ifname, &state->if_ether_addr,
++		                          awdl_mtu_for(state->wlan_ifname, state->wlan_is_file));
+ 		if ((err = state->host_fd) < 0) {
+ 			log_error("Could not open device: %s", state->host_ifname);
+ 			return err;
+@@ -363,6 +408,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
  	if (!state || !state->wlan_handle)
  		return -EINVAL;
  	err = pcap_inject(state->wlan_handle, buf, len);
@@ -406,8 +567,26 @@ index 03fd7a9..010c186 100644
  	if (err < 0) {
  		log_error("unable to inject packet (%s)", pcap_geterr(state->wlan_handle));
  		return err;
+@@ -370,6 +426,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
+ 	return 0;
+ }
+ 
++int wlan_send_nowait(const struct io_state *state, const uint8_t *buf, int len) {
++	if (!state || !state->wlan_handle)
++		return -EINVAL;
++	if (pcap_inject(state->wlan_handle, buf, len) >= 0)
++		return 0;
++	if (errno == EAGAIN)
++		return -EAGAIN;
++	log_error("unable to inject packet (%s)", pcap_geterr(state->wlan_handle));
++	return -EIO;
++}
++
+ int host_send(const struct io_state *state, const uint8_t *buf, int len) {
+ 	if (!state || !state->host_fd)
+ 		return -EINVAL;
 diff --git a/daemon/io.h b/daemon/io.h
-index 1deb21a..db62b25 100644
+index 1deb21a..58e71cb 100644
 --- a/daemon/io.h
 +++ b/daemon/io.h
 @@ -43,6 +43,10 @@ struct io_state {
@@ -421,6 +600,16 @@ index 1deb21a..db62b25 100644
  };
  
  int io_state_init(struct io_state *state, const char *wlan, const char *host, const struct ether_addr *bssid_filter);
+@@ -51,6 +55,9 @@ void io_state_free(struct io_state *state);
+ 
+ int wlan_send(const struct io_state *state, const uint8_t *buf, int len);
+ 
++/* As wlan_send, but -EAGAIN at once (nothing logged) when the socket is full. */
++int wlan_send_nowait(const struct io_state *state, const uint8_t *buf, int len);
++
+ int host_send(const struct io_state *state, const uint8_t *buf, int len);
+ 
+ int host_recv(const struct io_state *state, uint8_t *buf, int *len);
 diff --git a/daemon/netutils.c b/daemon/netutils.c
 index 5ce37d3..f182a64 100644
 --- a/daemon/netutils.c
@@ -556,7 +745,7 @@ index b800c87..32520af 100644
  
  int neighbor_remove_rfc4291(int ifindex, const struct ether_addr *);
 diff --git a/daemon/owl.c b/daemon/owl.c
-index 6136d39..81898ed 100644
+index 6136d39..04e82f4 100644
 --- a/daemon/owl.c
 +++ b/daemon/owl.c
 @@ -20,6 +20,8 @@
@@ -568,7 +757,7 @@ index 6136d39..81898ed 100644
  #include <signal.h>
  #include <syslog.h>
  #include <errno.h>
-@@ -91,15 +93,29 @@ int main(int argc, char *argv[]) {
+@@ -91,15 +93,30 @@ int main(int argc, char *argv[]) {
  	int log_level = LOG_INFO;
  	int filter_rssi = 1;
  	int no_monitor_mode = 0;
@@ -578,6 +767,7 @@ index 6136d39..81898ed 100644
 +	int dps_infra_channel = 0;
 +	int ht40 = 0;
 +	int vht80 = 0;
++	int vht_ampdu_exp = 7;
 +	int realtime = 0;
 +	int accept_addba = 0;
 +	int probe_addba = 0;
@@ -595,11 +785,11 @@ index 6136d39..81898ed 100644
  	struct daemon_state state;
  
 -	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fN")) != -1) {
-+	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fNFIP:M:SC:HVRr:Ap:G:g:B")) != -1) {
++	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fNFIP:M:SC:HVE:Rr:Ap:G:g:B")) != -1) {
  		switch (c) {
  			case 'D':
  				daemon = 1;
-@@ -126,6 +142,129 @@ int main(int argc, char *argv[]) {
+@@ -126,6 +143,140 @@ int main(int argc, char *argv[]) {
  			case 'N':
  				no_monitor_mode = 1;
  				break;
@@ -693,6 +883,17 @@ index 6136d39..81898ed 100644
 +				/* VHT 80 MHz capable (radio chanctx must be 80 MHz) */
 +				vht80 = 1;
 +				break;
++			case 'E':
++				/* With -V: the A-MPDU length exponent our VHT caps claim (default 7, 1 MiB, what
++				 * the iPhone and the MT7921/rtw89 claim for themselves; 3 = 64 KiB, before
++				 * 2026-11-30). At 3 the iPhone's A-MPDUs to us stopped at 43 frames, 2250 of
++				 * 3110 (20261114-230004-rx-vht80); the Block Ack window allows 64. */
++				vht_ampdu_exp = atoi(optarg);
++				if (vht_ampdu_exp < 0 || vht_ampdu_exp > 7 || optarg[0] < '0' || optarg[0] > '7' || optarg[1]) {
++					fprintf(stderr, "-E wants 0..7 (VHT A-MPDU length exponent)\n");
++					return EXIT_FAILURE;
++				}
++				break;
 +			case 'S':
 +				/* DPS without "dual band" (radio held on 2.4 GHz ch 6), E2.8 */
 +				dps_single_band = 1;
@@ -729,7 +930,7 @@ index 6136d39..81898ed 100644
  			case '?':
  				if (optopt == 'i')
  					fprintf(stderr, "Option -%c needs to specify a wireless interface.\n", optopt);
-@@ -170,6 +309,9 @@ int main(int argc, char *argv[]) {
+@@ -170,6 +321,9 @@ int main(int argc, char *argv[]) {
  		case 6:
  			chan = CHAN_OPCLASS_6;
  			break;
@@ -739,7 +940,7 @@ index 6136d39..81898ed 100644
  		case 44:
  			chan = CHAN_OPCLASS_44;
  			break;
-@@ -177,7 +319,7 @@ int main(int argc, char *argv[]) {
+@@ -177,7 +331,7 @@ int main(int argc, char *argv[]) {
  			chan = CHAN_OPCLASS_149;
  			break;
  		default:
@@ -748,7 +949,7 @@ index 6136d39..81898ed 100644
  			return EXIT_FAILURE;
  	}
  
-@@ -193,6 +335,60 @@ int main(int argc, char *argv[]) {
+@@ -193,6 +347,61 @@ int main(int argc, char *argv[]) {
  		return EXIT_FAILURE;
  	}
  	state.awdl_state.filter_rssi = filter_rssi;
@@ -758,6 +959,7 @@ index 6136d39..81898ed 100644
 +	state.awdl_state.dps_infra_channel = (uint8_t) dps_infra_channel;
 +	state.awdl_state.ht40 = (uint8_t) ht40;
 +	state.awdl_state.vht80 = (uint8_t) vht80;
++	state.awdl_state.vht_ampdu_exp = (uint8_t) vht_ampdu_exp;
 +	state.awdl_state.realtime = (uint8_t) realtime;
 +	state.awdl_state.accept_addba = (uint8_t) accept_addba;
 +	if (accept_addba)
@@ -787,7 +989,7 @@ index 6136d39..81898ed 100644
 +	if (ht40)
 +		log_info("HT caps: 40 MHz");
 +	if (vht80)
-+		log_info("VHT caps: 80 MHz (TLV 0x11)");
++		log_info("VHT caps: 80 MHz (TLV 0x11), A-MPDU up to %d KiB", (8192 << vht_ampdu_exp) / 1024);
 +	if (dps_single_band)
 +		log_info("DPS: single band (no dual-band flag)");
 +	if (dps_infra_channel)
@@ -1004,7 +1206,7 @@ index eaa9945..ea77983 100644
  
  typedef void (*awdl_peer_cb)(struct awdl_peer *, void *arg);
 diff --git a/src/rx.c b/src/rx.c
-index 9c0d68e..13f8422 100644
+index 9c0d68e..4c2ae66 100644
 --- a/src/rx.c
 +++ b/src/rx.c
 @@ -102,6 +102,8 @@ int awdl_handle_chanseq_tlv(struct awdl_peer *src, const struct buf *val,
@@ -1087,7 +1289,57 @@ index 9c0d68e..13f8422 100644
  	}
  
  	if (subtype == AWDL_ACTION_MIF)
-@@ -417,7 +469,8 @@ wire_error:
+@@ -374,15 +426,24 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+ 	read_be16(frame, 6, &ether_type);
+ 	buf_strip(frame, sizeof(struct awdl_data));
+ 
+-	**out = buf_new_owned(ETHER_MAX_LEN);
+-
+-	/* TODO use checked write methods */
+-	offset += write_ether_addr(**out, offset, dst);
+-	offset += write_ether_addr(**out, offset, src);
+-	offset += write_be16(**out, offset, ether_type);
++	/* The buffer holds the largest Ethernet frame; it is cut to the frame's own length below.
++	 * Uncut, every frame went to awdl0 as 1518 bytes, the rest uninitialised heap (a 86-byte
++	 * TCP ACK included: all 6,412 frames from the iPhone in 20261116-110005-send-agg-bcn2). A
++	 * payload that does not fit (more than awdl0's MTU can carry) is refused, not truncated. */
++	struct buf *eth = buf_new_owned(ETHER_MAX_LEN);
++	if (ETHER_HDR_LEN + buf_len(frame) > buf_len(eth)) {
++		log_debug("awdl_data: %d bytes from %s do not fit an Ethernet frame", buf_len(frame), ether_ntoa(src));
++		buf_free(eth);
++		return RX_TOO_LONG;
++	}
++	offset += write_ether_addr(eth, offset, dst);
++	offset += write_ether_addr(eth, offset, src);
++	offset += write_be16(eth, offset, ether_type);
+ 	/* TODO avoid copying bytes */
+-	offset += write_bytes(**out, offset, buf_data(frame), buf_len(frame));
++	offset += write_bytes(eth, offset, buf_data(frame), buf_len(frame));
++	buf_take(eth, buf_len(eth) - offset);
+ 
++	**out = eth;
+ 	(*out)++;
+ 
+ 	return RX_OK;
+@@ -390,12 +451,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+ 
+ int awdl_rx_data_amsdu(const struct buf *frame, struct buf ***out, const struct ether_addr *src __attribute__((unused)),
+                        const struct ether_addr *dst __attribute__((unused)), struct awdl_state *state) {
+-	/* Iterate over all subframes */
++	int count = 0;
++	/* Iterate over all subframes. At most AWDL_RX_MAX_FRAMES: each one takes an entry of the
++	 * caller's fixed array, and a peer chooses how many tiny subframes a frame carries. */
+ 	while (buf_len(frame) > 0) {
+ 		struct ether_addr src_a, dst_a;
+ 		uint16_t len_a;
+ 		int err;
+ 		const struct buf *subframe;
++		if (++count > AWDL_RX_MAX_FRAMES)
++			return RX_TOO_LONG;
+ 		READ_ETHER_ADDR(frame, 0, &dst_a);
+ 		READ_ETHER_ADDR(frame, 6, &src_a);
+ 		READ_BE16(frame, 12, &len_a);
+@@ -417,7 +482,8 @@ wire_error:
  	return RX_TOO_SHORT;
  }
  
@@ -1097,7 +1349,7 @@ index 9c0d68e..13f8422 100644
  	struct ieee80211_radiotap_iterator iter;
  	int err;
  
-@@ -440,6 +493,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
+@@ -440,6 +506,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
  				case IEEE80211_RADIOTAP_DBM_ANTSIGNAL: /* https://www.radiotap.org/fields/Antenna%20signal.html */
  					if (rssi)
  						*rssi = *(signed char *) iter.this_arg;
@@ -1109,7 +1361,7 @@ index 9c0d68e..13f8422 100644
  				default:
  					/* ignore */
  					break;
-@@ -469,10 +527,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -469,10 +540,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	uint16_t fc, qosc; /* frame and QoS control */
  	signed char rssi;
  	uint64_t tsft;
@@ -1124,7 +1376,7 @@ index 9c0d68e..13f8422 100644
  		return RX_UNEXPECTED_FORMAT;
  	BUF_STRIP(frame, le16toh(((const struct ieee80211_radiotap_header *) buf_data(frame))->it_len));
  
-@@ -486,17 +546,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -486,17 +559,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	to = &ieee80211->addr1;
  	fc = le16toh(ieee80211->frame_control);
  
@@ -1212,6 +1464,25 @@ index 9c0d68e..13f8422 100644
  			return awdl_rx_action(frame, rssi, tsft, from, to, state);
  		case IEEE80211_FTYPE_DATA | IEEE80211_STYPE_DATA | IEEE80211_STYPE_QOS_DATA:
  			READ_LE16(frame, 0, &qosc);
+diff --git a/src/rx.h b/src/rx.h
+index 618993f..fbcb53b 100644
+--- a/src/rx.h
++++ b/src/rx.h
+@@ -36,8 +36,14 @@ enum RX_RESULT {
+ 	RX_UNEXPECTED_TYPE = -2,
+ 	RX_UNEXPECTED_VALUE = -3,
+ 	RX_TOO_SHORT = -3,
++	RX_TOO_LONG = -4,
+ };
+ 
++/* Most host frames one received frame may yield (an A-MSDU carries several). awdl_rx
++ * writes at most this many entries into the caller's array; a frame with more subframes is
++ * refused. The iPhone never sends A-MSDU on AWDL (2026-11-12), so one is the usual count. */
++#define AWDL_RX_MAX_FRAMES 16
++
+ int awdl_handle_sync_params_tlv(struct awdl_peer *src, const struct buf *val, struct awdl_state *state, uint64_t tsft);
+ 
+ int awdl_handle_chanseq_tlv(struct awdl_peer *src, const struct buf *val, struct awdl_state *state);
 diff --git a/src/schedule.c b/src/schedule.c
 index af757bb..725f797 100644
 --- a/src/schedule.c
@@ -1451,10 +1722,10 @@ index 6427612..d7fdf30 100644
 +	return buf;
 +}
 diff --git a/src/state.h b/src/state.h
-index 3b33dd8..c9b8462 100644
+index 3b33dd8..8e9f18b 100644
 --- a/src/state.h
 +++ b/src/state.h
-@@ -41,11 +41,30 @@ struct awdl_stats {
+@@ -41,11 +41,31 @@ struct awdl_stats {
  	uint64_t tx_data;
  	uint64_t tx_data_unicast;
  	uint64_t tx_data_multicast;
@@ -1468,6 +1739,7 @@ index 3b33dd8..c9b8462 100644
 +	uint64_t tx_status_fail;
 +	uint64_t rx_addba;
 +	uint64_t tx_presence; /* unicast frames the slot schedule would have held back */
++	uint64_t tx_busy; /* times a unicast frame found the injection socket full and waited */
  };
  
 +/* A peer's Block Ack request waiting for our answer (see -A) */
@@ -1485,7 +1757,7 @@ index 3b33dd8..c9b8462 100644
  /* Complete node state */
  struct awdl_state {
  	struct ether_addr self_address;
-@@ -75,6 +94,48 @@ struct awdl_state {
+@@ -75,6 +95,50 @@ struct awdl_state {
  
  	int filter_rssi; /* whether or not to filter (default: true) */
  	signed char rssi_threshold; /* peers exceeding this threshold are discovered */
@@ -1500,6 +1772,8 @@ index 3b33dd8..c9b8462 100644
 +	/* -V: also advertise VHT 80 MHz (TLV 0x11 with a VHT Capabilities element, as the iPhone
 +	 * sends it); only honest when the radio's chanctx is 80 MHz (helper --vht80, E-VHT80). */
 +	uint8_t vht80;
++	/* -E: A-MPDU length exponent in those VHT caps (0-7: 8 KiB << n) */
++	uint8_t vht_ampdu_exp;
 +	/* -R: set the data-path-state real-time bit (0x2000); test whether the iPhone
 +	 * then commits more airtime to our channel (duty-cycle lever, E0.11). */
 +	uint8_t realtime;
@@ -1534,7 +1808,7 @@ index 3b33dd8..c9b8462 100644
  	signed char rssi_grace; /* once discovered accept lower RSSI */
  
  	struct awdl_election_state election;
-@@ -104,4 +165,13 @@ unsigned int ieee80211_state_next_sequence_number(struct ieee80211_state *);
+@@ -104,4 +168,13 @@ unsigned int ieee80211_state_next_sequence_number(struct ieee80211_state *);
  
  uint64_t clock_time_us();
  
@@ -1549,10 +1823,10 @@ index 3b33dd8..c9b8462 100644
 +
  #endif /* AWDL_STATE_H_ */
 diff --git a/src/tx.c b/src/tx.c
-index b98db03..ee3802c 100644
+index b98db03..372c332 100644
 --- a/src/tx.c
 +++ b/src/tx.c
-@@ -229,43 +229,84 @@ int awdl_init_ht_capabilities_tlv(uint8_t *buf, const struct awdl_state *state _
+@@ -229,43 +229,85 @@ int awdl_init_ht_capabilities_tlv(uint8_t *buf, const struct awdl_state *state _
  	tlv->type = AWDL_ENHANCED_DATA_RATE_CAPABILITIES_TLV;
  	tlv->length = htole16(sizeof(struct awdl_ht_capabilities_tlv) - sizeof(struct tl));
  
@@ -1595,13 +1869,14 @@ index b98db03..ee3802c 100644
 +/* E-VHT80: the iPhone sends its VHT capabilities as a plain 802.11 VHT Capabilities element
 + * (ID 191) inside TLV 0x11 (measured 2026-11-13: `bf 0c 76f0b113 faff0000 faff0020`).
 + * Ours claims only what the monitor pair can receive at 80 MHz: RX LDPC (0x10), short GI
-+ * 80 MHz (0x20), A-MPDU length exponent 3 (64 KiB, as ampdu_params 0x1b in the HT TLV), no
++ * 80 MHz (0x20), the A-MPDU length exponent of -E (default 7, 1 MiB, as the chips claim for
++ * themselves; it was 3, 64 KiB, which held the iPhone to 43 frames per A-MPDU), no
 + * beamforming (we cannot answer sounding); 2 streams MCS 0-9 (map 0xfffa) both ways. */
 +int awdl_init_vht_capabilities_tlv(uint8_t *buf, const struct awdl_state *state) {
 +	if (!state->vht80)
 +		return 0;
 +	uint8_t *p = buf;
-+	uint32_t cap = htole32(0x00000030 | (3u << 23));
++	uint32_t cap = htole32(0x00000030 | ((uint32_t) (state->vht_ampdu_exp & 7) << 23));
 +	uint16_t map = htole16(0xfffa), zero = 0;
 +	*p++ = AWDL_IEEE80211_CNTNR_TLV;
 +	uint16_t len = htole16(2 + 12);
@@ -1665,7 +1940,7 @@ index b98db03..ee3802c 100644
  }
  
  int awdl_init_arpa_tlv(uint8_t *buf, const struct awdl_state *state) {
-@@ -294,7 +335,7 @@ int awdl_init_version_tlv(uint8_t *buf, const struct awdl_state *state) {
+@@ -294,7 +336,7 @@ int awdl_init_version_tlv(uint8_t *buf, const struct awdl_state *state) {
  	return sizeof(struct awdl_version_tlv);
  }
  
@@ -1674,7 +1949,7 @@ index b98db03..ee3802c 100644
  	/*
  	 * TX radiotap headers and mac80211
  	 * https://www.kernel.org/doc/Documentation/networking/mac80211-injection.txt
-@@ -306,11 +347,17 @@ int ieee80211_init_radiotap_header(uint8_t *buf) {
+@@ -306,11 +348,17 @@ int ieee80211_init_radiotap_header(uint8_t *buf) {
  	hdr->it_version = 0;
  	hdr->it_pad = 0;
  
@@ -1697,7 +1972,7 @@ index b98db03..ee3802c 100644
  
  	hdr->it_len = htole16((uint16_t) (ptr - buf));
  	hdr->it_present = htole32(present);
-@@ -360,11 +407,71 @@ int ieee80211_add_fcs(const uint8_t *start, uint8_t *end) {
+@@ -360,11 +408,71 @@ int ieee80211_add_fcs(const uint8_t *start, uint8_t *end) {
  	return sizeof(uint32_t);
  }
  
@@ -1770,7 +2045,7 @@ index b98db03..ee3802c 100644
  	ptr += ieee80211_init_awdl_action_hdr(ptr, &state->self_address, &state->dst, ieee80211_state);
  	ptr += awdl_init_action(ptr, type);
  	ptr += awdl_init_sync_params_tlv(ptr, state);
-@@ -374,6 +481,8 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
+@@ -374,6 +482,8 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
  	ptr += awdl_init_service_params_tlv(ptr, state);
  	if (type == AWDL_ACTION_MIF)
  		ptr += awdl_init_ht_capabilities_tlv(ptr, state);
@@ -1779,7 +2054,7 @@ index b98db03..ee3802c 100644
  	if (type == AWDL_ACTION_MIF)
  		ptr += awdl_init_arpa_tlv(ptr, state);
  	ptr += awdl_init_data_path_state_tlv(ptr, state);
-@@ -386,11 +495,32 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
+@@ -386,11 +496,32 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
  
  int awdl_init_full_data_frame(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,
                                const uint8_t *payload, unsigned int plen,
@@ -1816,10 +2091,18 @@ index b98db03..ee3802c 100644
  	ptr += awdl_init_data(ptr, state);
  	memcpy(ptr, payload, plen);
 diff --git a/src/tx.h b/src/tx.h
-index 57586bd..2afec20 100644
+index 57586bd..5b33ba2 100644
 --- a/src/tx.h
 +++ b/src/tx.h
-@@ -45,6 +45,8 @@ int awdl_init_service_params_tlv(uint8_t *buf, const struct awdl_state *);
+@@ -27,6 +27,7 @@
+ enum TX_RESULT {
+ 	TX_OK = 0,
+ 	TX_FAIL = -1,
++	TX_BUSY = -2, /* the socket is full: nothing was sent, try the same frame again */
+ };
+ 
+ int awdl_init_action(uint8_t *buf, enum awdl_action_type);
+@@ -45,6 +46,8 @@ int awdl_init_service_params_tlv(uint8_t *buf, const struct awdl_state *);
  
  int awdl_init_ht_capabilities_tlv(uint8_t *buf, const struct awdl_state *);
  
@@ -1828,7 +2111,7 @@ index 57586bd..2afec20 100644
  int awdl_init_data_path_state_tlv(uint8_t *buf, const struct awdl_state *);
  
  int awdl_init_arpa_tlv(uint8_t *buf, const struct awdl_state *);
-@@ -57,9 +59,15 @@ int awdl_init_data(uint8_t *buf, struct awdl_state *);
+@@ -57,9 +60,15 @@ int awdl_init_data(uint8_t *buf, struct awdl_state *);
  
  int awdl_init_full_data_frame(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,
                                const uint8_t *payload, unsigned int plen,

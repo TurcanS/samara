@@ -97,6 +97,11 @@ pub struct Up {
     /// borrow default since E-VHT80 (2026-11-14).
     #[arg(long, hide = true, conflicts_with_all = ["narrow", "ht40"])]
     pub vht80: bool,
+    /// With 80 MHz: the A-MPDU length exponent OWL's VHT caps claim (`-E`; 8 KiB << n). OWL's
+    /// default is 7 (1 MiB) since 2026-11-30; 3 (64 KiB) is what it claimed before, which held
+    /// the iPhone to 43 frames per A-MPDU (EXPERIMENTS "Code pass 2026-11-30"). For A/B runs.
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(0..=7), value_name = "0-7")]
+    pub vht_ampdu_exp: Option<u32>,
     /// No 80 MHz: the GO at 40 MHz and HT caps only (API 9 behaviour).
     #[arg(long, hide = true, conflicts_with = "narrow")]
     pub ht40: bool,

@@ -17,10 +17,11 @@ Rules for every entry:
 - Raw result: session folder under `probe/sessions/`, frames, symbols.
 - Conclusion, and the doc sections it changed.
 
-**Where things stand (2026-11-22), newest conclusions first; search the heading to find the entry:**
+**Where things stand (2026-11-30), newest conclusions first; search the heading to find the entry:**
 
 | Question | Answer | Entry |
 |---|---|---|
+| What caps the iPhone's A-MPDUs to us, and our frame size? | Our VHT caps (64 KiB: 43 frames) and awdl0 MTU 1450 (iPhone: 1500). Built: exponent 7, MTU 1500, no drops on a full socket; not yet on the radio | "Code pass 2026-11-30" |
 | Why is the Realtek rtw89 laptop slow (send 0.2, receive 0.56 MB/s)? | The chip holds frames for a peer without a station entry (the AP's own mac_id, 17 every ~140 ms). Station entry (OWL `-g`, default on rtw89): **send 5.5, receive 20.5 MB/s** | "E-RTW89 Phase 0" (2026-11-22) |
 | Can rtw89 aggregate what we send? | **Yes: 5.5 → 40.5 MB/s** (receive 25.2) with our rtw89 build (`awdl_ba`) | "E-RTW89 F1" (2026-11-22) |
 | Which open spec rows do the recorded sessions already answer? | Q-A1, Q-D1, Q-T3; three archive layouts; a second request form | "C-1" (2026-11-16) |
@@ -1746,3 +1747,57 @@ grep 'Block Ack' /run/airdrop-owl.log
 - Conclusion: confirmed. rtw89 + this build is the fastest card so far in both directions.
 - Open: soak (several sends, a multi-GB file, listen, suspend/resume, a day of normal Wi-Fi with the build loaded);
   a send from another room (firmware rate control stepping down).
+
+### Code pass 2026-11-30 (no radio run; recorded sessions re-read) — **built, not yet on the radio [LIVE]**
+Four changes from reading the code against `20261114-230004-rx-vht80` (receive, MT7921, 80 MHz) and
+`20261116-110005-send-agg-bcn2` (send, 30.6 MB/s). OWL is rebuilt (`vendor/owl/build/daemon/owl`,
+`packaging/owl-airdrop.patch` saved), the helper is rebuilt (API 11, same number). Neither is installed.
+
+1. **The iPhone's A-MPDUs to us are capped by what we advertise.** Its data frames in the receive trace come in bursts
+   (TSFT 10-15 µs apart inside one, ≥ 200 µs between): 2,250 of 3,110 bursts are exactly **43 frames**, none longer
+   than 44. 43 subframes of 1,496 B are 64.3 KB; 44 do not fit 65,535 B. That is the A-MPDU length exponent 3 our
+   VHT caps (TLV 0x11) claim; the Block Ack window we grant is 64, the iPhone claims exponent 7 for itself, and
+   mt7921 and rtw89 both claim 7 for their own station role (`IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK`).
+   **Change:** OWL claims 7 by default; `-E 0..7` sets it (helper: hidden `--vht-ampdu-exp N`, for the A/B).
+   Arithmetic from the same trace: 13.8 µs per frame, 374 µs median gap between back-to-back full bursts, so 43 →
+   45.0 frames/ms and 64 → 51.4 frames/ms (+14 %) while the iPhone has data queued.
+2. **awdl0 MTU 1450 → 1500.** Every SYN-ACK from the iPhone says MSS 1440 (MTU 1500); ours said 1390, so each frame
+   both ways carried 1,378 B of TCP payload instead of 1,428 (+3.6 %). OWL's 1450 was what fits under the monitor
+   vif's MTU 1500 (AF_PACKET refuses frames longer than MTU + 14). **Change:** the helper sets MTU 1600 on
+   `awdlmon`/`awdlact` (mac80211 allows up to 2304), and OWL sizes awdl0 from the injection vif: its MTU − 50, at
+   most 1500. Old helper + new OWL, or a driver that refuses the MTU: 1450 as before. With exponent 3 this would gain
+   nothing on receive (the cap is in bytes); with 1. it adds to it.
+3. **OWL no longer stalls and drops when the injection socket is full.** `wlan_send` waited up to 40 ms in `poll()`
+   with the whole event loop stopped (no receive, no MIF/PSF), then dropped the frame: 40 `unable to inject` in the
+   30.6 MB/s run, 34-110 in others, each one resent by TCP. **Change:** unicast data keeps the frame and waits for
+   room on an `EV_WRITE` watcher; the loop keeps running. The traffic line counts the waits (`socket full N`,
+   episodes); `scripts/air-check.py` prints them and the awdl0 MTU. Multicast and action frames are unchanged.
+4. **OWL's receive path padded every frame to 1518 B.** All 6,412 frames from the iPhone in the send trace are 1518 B
+   on awdl0, its 86-byte TCP ACKs included: the output buffer was never cut to the frame's length, so the tap got
+   uninitialised heap after each packet (the kernel trims by the IPv6 length, so it worked). **Fixed**, and a payload
+   too long for the buffer is refused instead of passed on as garbage. Also fixed: the A-MSDU loop wrote one entry
+   per subframe into a 16-entry stack array without a bound (OWL runs as root and parses frames from the air; the
+   iPhone never sends A-MSDU, any AWDL peer could). Now at most 16, and partial results are freed.
+- Helper, not radio: the 2-second channel check read and parsed all of `/run/airdrop-owl.log` each time; it now reads
+  only what was added (`owl::PeerLog`).
+
+Run (after installing both; the iPhone off the ch 36 network, C-2):
+```sh
+cargo build --release
+pkexec install -Dm755 "$PWD/target/release/airdrop-helper" /usr/lib/airdrop/airdrop-helper
+pkexec install -Dm755 -o root -g root "$PWD/vendor/owl/build/daemon/owl" /usr/lib/airdrop/owl   # the helper takes this path first
+H=$PWD/target/release
+# A: control, the old exponent (MTU 1500 in both runs)
+NAME=rx-exp3 DUR=60 AIRDROP=$H/airdrop AIRDROP_HELPER_ARGS="--vht-ampdu-exp 3" scripts/airdrop-trace.sh --mode borrow
+# B: the new default
+NAME=rx-exp7 DUR=60 AIRDROP=$H/airdrop scripts/airdrop-trace.sh --mode borrow
+# send, the new default
+NAME=send-1130 DUR=120 AIRDROP=$H/airdrop scripts/airdrop-trace.sh send --mode borrow -r iphone probe/testfiles/big_buck_bunny_720p_h264.mov
+grep -E 'MTU|A-MPDU up to|socket full' /run/airdrop-owl.log | head; python3 -I scripts/air-check.py probe/sessions/*-send-1130
+```
+Share the same 150.9 MB / 25 items set in A and B. Predictions: `awdl0: MTU 1500` in owl.log; SYN-ACK MSS 1440 both
+ways; in B the iPhone's bursts reach 60-64 frames (re-run the burst count from this entry on `air.pcap`) and receive
+is faster than A by 5-15 % (21.0 MB/s on 11-14); the send has 0 `unable to inject` and is not slower than 30.6 MB/s.
+Refuted if B's bursts still stop at 43 (the iPhone does not take the exponent from TLV 0x11), or if B loses frames A
+does not (`air-check.py` retries, the iPhone's retry share). Revert paths: `--vht-ampdu-exp 3`; the MTU through an
+old helper; the backpressure only by rebuilding OWL from the previous patch.

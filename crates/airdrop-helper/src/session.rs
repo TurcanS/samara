@@ -316,6 +316,8 @@ pub struct Session<'a> {
     prefer_seen: Option<(u32, u32)>,
     prefer_sent: Option<u32>,
     no_peer_since: Option<Instant>,
+    /// OWL's log, read as it grows (peers and their channel sequences).
+    peer_log: owl::PeerLog,
 }
 
 /// Teardown also runs if `up()` or `wait()` panics: Wi-Fi must come back regardless.
@@ -345,6 +347,7 @@ impl<'a> Session<'a> {
             prefer_seen: None,
             prefer_sent: None,
             no_peer_since: None,
+            peer_log: owl::PeerLog::default(),
         })
     }
 
@@ -597,6 +600,7 @@ impl<'a> Session<'a> {
             dps_infra_channel: a.dps_infra_channel,
             narrow: a.narrow,
             vht80: self.vht80,
+            vht_ampdu_exp: a.vht_ampdu_exp,
             realtime: a.realtime,
             tx_rate: a.tx_rate.clone(),
             ampdu: a.ampdu,
@@ -942,7 +946,7 @@ impl<'a> Session<'a> {
     /// to mostly ours, which ends the wish by itself).
     fn channel_hint(&mut self) {
         const HOME: u32 = 149;
-        let view = owl::peer_view();
+        let view = self.peer_log.view();
         let count = |seq: &[u32], c: u32| seq.iter().filter(|&&s| s == c).count();
         let mut want = None;
         if view.present {
