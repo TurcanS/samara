@@ -119,6 +119,10 @@ pub struct Up {
     /// the iPhone to 43 frames per A-MPDU (EXPERIMENTS "Code pass 2026-11-30"). For A/B runs.
     #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(0..=7), value_name = "0-7")]
     pub vht_ampdu_exp: Option<u32>,
+    /// Experiment (EXPERIMENTS "Code pass 2026-11-30, third round"): OWL's injection socket send
+    /// buffer in bytes (`-W`); unset, the kernel's default (~212 KiB).
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(65536..=16_777_216), value_name = "BYTES")]
+    pub owl_sndbuf: Option<u32>,
     /// No 80 MHz: the GO at 40 MHz and HT caps only (API 9 behaviour).
     #[arg(long, hide = true, conflicts_with = "narrow")]
     pub ht40: bool,

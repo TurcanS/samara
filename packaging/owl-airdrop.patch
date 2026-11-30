@@ -444,10 +444,10 @@ index 7580133..cdec921 100644
  void awdl_switch_channel(struct ev_loop *loop, ev_timer *handle, int revents);
  
 diff --git a/daemon/io.c b/daemon/io.c
-index 03fd7a9..a35db49 100644
+index 03fd7a9..b471989 100644
 --- a/daemon/io.c
 +++ b/daemon/io.c
-@@ -18,6 +18,7 @@
+@@ -18,12 +18,14 @@
   */
  
  #include <errno.h>
@@ -455,7 +455,14 @@ index 03fd7a9..a35db49 100644
  #include <unistd.h>
  #include <string.h>
  #include <stdio.h>
-@@ -124,7 +125,36 @@ static int open_savefile(const char *filename, pcap_t **pcap_handle) {
+ #include <fcntl.h>
+ #include <net/if.h>
+ #include <sys/ioctl.h>
++#include <sys/socket.h>
+ #ifndef __APPLE__
+ #include <linux/if_tun.h>
+ #else
+@@ -124,7 +126,36 @@ static int open_savefile(const char *filename, pcap_t **pcap_handle) {
  	return fd;
  }
  
@@ -493,7 +500,7 @@ index 03fd7a9..a35db49 100644
  #ifndef __APPLE__
  	static int one = 1;
  	struct ifreq ifr;
-@@ -171,6 +201,19 @@ static int open_tun(char *dev, const struct ether_addr *self) {
+@@ -171,6 +202,19 @@ static int open_tun(char *dev, const struct ether_addr *self) {
  
  	// Get current flags and set them
  	ioctl(s, SIOCGIFFLAGS, &ifr);
@@ -513,7 +520,7 @@ index 03fd7a9..a35db49 100644
  	ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
  	if ((err = ioctl(s, SIOCSIFFLAGS, &ifr)) < 0) {
  		log_error("tun: unable to set up");
-@@ -178,13 +221,14 @@ static int open_tun(char *dev, const struct ether_addr *self) {
+@@ -178,13 +222,14 @@ static int open_tun(char *dev, const struct ether_addr *self) {
  		return err;
  	}
  
@@ -530,7 +537,7 @@ index 03fd7a9..a35db49 100644
  
  	close(s);
  
-@@ -222,7 +266,7 @@ static int open_tun(char *dev, const struct ether_addr *self) {
+@@ -222,7 +267,7 @@ static int open_tun(char *dev, const struct ether_addr *self) {
  			}
  
  			/* Set reduced MTU */
@@ -539,7 +546,7 @@ index 03fd7a9..a35db49 100644
  			if ((err = ioctl(s, SIOCSIFMTU, (caddr_t) &ifr)) < 0) {
  				log_error("tun: unable to set MTU");
  				close(fd);
-@@ -324,7 +368,8 @@ static int io_state_init_host(struct io_state *state, const char *host) {
+@@ -324,7 +369,8 @@ static int io_state_init_host(struct io_state *state, const char *host) {
  	if (strlen(host) > 0) {
  		strcpy(state->host_ifname, host);
  		/* Host interface needs to have same ether_addr, to make active (!) monitor mode work */
@@ -549,7 +556,7 @@ index 03fd7a9..a35db49 100644
  		if ((err = state->host_fd) < 0) {
  			log_error("Could not open device: %s", state->host_ifname);
  			return err;
-@@ -363,6 +408,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
+@@ -363,6 +409,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
  	if (!state || !state->wlan_handle)
  		return -EINVAL;
  	err = pcap_inject(state->wlan_handle, buf, len);
@@ -567,10 +574,24 @@ index 03fd7a9..a35db49 100644
  	if (err < 0) {
  		log_error("unable to inject packet (%s)", pcap_geterr(state->wlan_handle));
  		return err;
-@@ -370,6 +426,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
+@@ -370,6 +427,31 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
  	return 0;
  }
  
++int wlan_set_sndbuf(const struct io_state *state, int bytes) {
++	int fd, granted = 0;
++	socklen_t len = sizeof(granted);
++
++	if (!state || state->wlan_is_file || (fd = pcap_get_selectable_fd(state->wlan_handle)) < 0)
++		return -EINVAL;
++	if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &bytes, sizeof(bytes)) < 0 &&
++	    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) < 0)
++		return -errno;
++	if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &granted, &len) < 0)
++		return -errno;
++	return granted;
++}
++
 +int wlan_send_nowait(const struct io_state *state, const uint8_t *buf, int len) {
 +	if (!state || !state->wlan_handle)
 +		return -EINVAL;
@@ -586,7 +607,7 @@ index 03fd7a9..a35db49 100644
  	if (!state || !state->host_fd)
  		return -EINVAL;
 diff --git a/daemon/io.h b/daemon/io.h
-index 1deb21a..58e71cb 100644
+index 1deb21a..0a8b47e 100644
 --- a/daemon/io.h
 +++ b/daemon/io.h
 @@ -43,6 +43,10 @@ struct io_state {
@@ -600,10 +621,14 @@ index 1deb21a..58e71cb 100644
  };
  
  int io_state_init(struct io_state *state, const char *wlan, const char *host, const struct ether_addr *bssid_filter);
-@@ -51,6 +55,9 @@ void io_state_free(struct io_state *state);
+@@ -51,6 +55,13 @@ void io_state_free(struct io_state *state);
  
  int wlan_send(const struct io_state *state, const uint8_t *buf, int len);
  
++/* -W: the injection socket's send buffer in bytes (root: SO_SNDBUFFORCE). Returns what the
++ * kernel granted (it doubles the request for its own bookkeeping), or a negative errno. */
++int wlan_set_sndbuf(const struct io_state *state, int bytes);
++
 +/* As wlan_send, but -EAGAIN at once (nothing logged) when the socket is full. */
 +int wlan_send_nowait(const struct io_state *state, const uint8_t *buf, int len);
 +
@@ -745,7 +770,7 @@ index b800c87..32520af 100644
  
  int neighbor_remove_rfc4291(int ifindex, const struct ether_addr *);
 diff --git a/daemon/owl.c b/daemon/owl.c
-index 6136d39..04e82f4 100644
+index 6136d39..e41f295 100644
 --- a/daemon/owl.c
 +++ b/daemon/owl.c
 @@ -20,6 +20,8 @@
@@ -757,7 +782,7 @@ index 6136d39..04e82f4 100644
  #include <signal.h>
  #include <syslog.h>
  #include <errno.h>
-@@ -91,15 +93,30 @@ int main(int argc, char *argv[]) {
+@@ -91,15 +93,31 @@ int main(int argc, char *argv[]) {
  	int log_level = LOG_INFO;
  	int filter_rssi = 1;
  	int no_monitor_mode = 0;
@@ -768,6 +793,7 @@ index 6136d39..04e82f4 100644
 +	int ht40 = 0;
 +	int vht80 = 0;
 +	int vht_ampdu_exp = 7;
++	long sndbuf = 0;
 +	int realtime = 0;
 +	int accept_addba = 0;
 +	int probe_addba = 0;
@@ -785,11 +811,11 @@ index 6136d39..04e82f4 100644
  	struct daemon_state state;
  
 -	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fN")) != -1) {
-+	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fNFIP:M:SC:HVE:Rr:Ap:G:g:B")) != -1) {
++	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fNFIP:M:SC:HVE:Rr:Ap:G:g:BW:")) != -1) {
  		switch (c) {
  			case 'D':
  				daemon = 1;
-@@ -126,6 +143,140 @@ int main(int argc, char *argv[]) {
+@@ -126,6 +144,151 @@ int main(int argc, char *argv[]) {
  			case 'N':
  				no_monitor_mode = 1;
  				break;
@@ -894,6 +920,17 @@ index 6136d39..04e82f4 100644
 +					return EXIT_FAILURE;
 +				}
 +				break;
++			case 'W':
++				/* Experiment (2026-11-30): the injection socket's send buffer. At the kernel's
++				 * default (~212 KiB, some 80 frames) the socket fills within ~4 ms of the peer
++				 * leaving our channel; more lets the driver hold what goes out when it is back.
++				 * Unset: the kernel's default, as before. */
++				sndbuf = atol(optarg);
++				if (sndbuf < 65536 || sndbuf > 16777216) {
++					fprintf(stderr, "-W wants 65536..16777216 (bytes)\n");
++					return EXIT_FAILURE;
++				}
++				break;
 +			case 'S':
 +				/* DPS without "dual band" (radio held on 2.4 GHz ch 6), E2.8 */
 +				dps_single_band = 1;
@@ -930,7 +967,7 @@ index 6136d39..04e82f4 100644
  			case '?':
  				if (optopt == 'i')
  					fprintf(stderr, "Option -%c needs to specify a wireless interface.\n", optopt);
-@@ -170,6 +321,9 @@ int main(int argc, char *argv[]) {
+@@ -170,6 +333,9 @@ int main(int argc, char *argv[]) {
  		case 6:
  			chan = CHAN_OPCLASS_6;
  			break;
@@ -940,7 +977,7 @@ index 6136d39..04e82f4 100644
  		case 44:
  			chan = CHAN_OPCLASS_44;
  			break;
-@@ -177,7 +331,7 @@ int main(int argc, char *argv[]) {
+@@ -177,7 +343,7 @@ int main(int argc, char *argv[]) {
  			chan = CHAN_OPCLASS_149;
  			break;
  		default:
@@ -949,7 +986,7 @@ index 6136d39..04e82f4 100644
  			return EXIT_FAILURE;
  	}
  
-@@ -193,6 +347,61 @@ int main(int argc, char *argv[]) {
+@@ -193,6 +359,68 @@ int main(int argc, char *argv[]) {
  		return EXIT_FAILURE;
  	}
  	state.awdl_state.filter_rssi = filter_rssi;
@@ -994,6 +1031,13 @@ index 6136d39..04e82f4 100644
 +		log_info("DPS: single band (no dual-band flag)");
 +	if (dps_infra_channel)
 +		log_info("DPS: infra channel %d (BSSID zeroed)", dps_infra_channel);
++	if (sndbuf) {
++		int granted = wlan_set_sndbuf(&state.io, (int) sndbuf);
++		if (granted < 0)
++			log_warn("send buffer: could not set %ld bytes (%s)", sndbuf, strerror(-granted));
++		else
++			log_info("send buffer: %d bytes (asked %ld)", granted, sndbuf);
++	}
 +	state.io.sta_ifindex = 0;
 +	state.io.sta_count = 0;
 +	state.io.sta_last_aid = 0;
@@ -1129,7 +1173,7 @@ index 31a8b71..bbc4d83 100644
  
  struct awdl_peer_state;
 diff --git a/src/peers.c b/src/peers.c
-index a56d0c4..64d5986 100644
+index a56d0c4..99396eb 100644
 --- a/src/peers.c
 +++ b/src/peers.c
 @@ -67,8 +67,11 @@ struct awdl_peer *awdl_peer_new(const struct ether_addr *addr) {
@@ -1164,11 +1208,35 @@ index a56d0c4..64d5986 100644
  	return peer;
  }
  
+@@ -87,8 +103,11 @@ awdl_peer_add(awdl_peers_t peers, const struct ether_addr *_addr, uint64_t now,
+ 	mkey_t addr = (mkey_t) _addr;
+ 	struct awdl_peer *peer;
+ 	status = hashmap_get(map, addr, (any_t *) &peer, 0 /* do not remove */);
+-	if (status == MAP_MISSING)
++	if (status == MAP_MISSING) {
++		if (hashmap_length(map) >= AWDL_PEERS_MAX)
++			return PEERS_FULL;
+ 		peer = awdl_peer_new(_addr); /* create new entry */
++	}
+ 
+ 	/* update */
+ 	peer->last_update = now;
 diff --git a/src/peers.h b/src/peers.h
-index eaa9945..ea77983 100644
+index eaa9945..28f2f45 100644
 --- a/src/peers.h
 +++ b/src/peers.h
-@@ -38,8 +38,11 @@ enum peers_status {
+@@ -33,13 +33,22 @@ enum peers_status {
+ 	PEERS_OK = 0, /* New peer added */
+ 	PEERS_MISSING = -1, /* Peer does not exist */
+ 	PEERS_INTERNAL = -2, /* Internal error */
++	PEERS_FULL = -3, /* The table holds AWDL_PEERS_MAX peers already */
+ };
+ 
++/* Most peers held at once. Any device in range can make itself a peer (one action frame per
++ * address), and each valid one also gets a neighbour entry in the kernel; peers expire after
++ * the timeout (-P, 10 s), so a flood of made-up addresses is bounded here instead. */
++#define AWDL_PEERS_MAX 256
++
  struct awdl_peer {
  	const struct ether_addr addr;
  	uint64_t last_update;
@@ -1180,7 +1248,7 @@ index eaa9945..ea77983 100644
  	uint64_t sync_offset;
  	char name[HOST_NAME_LENGTH_MAX + 1]; /* space for trailing zero */
  	char country_code[2 + 1];
-@@ -49,6 +52,24 @@ struct awdl_peer {
+@@ -49,6 +58,24 @@ struct awdl_peer {
  	uint8_t supports_v2 : 1;
  	uint8_t sent_mif : 1;
  	uint8_t is_valid : 1;
@@ -1206,7 +1274,7 @@ index eaa9945..ea77983 100644
  
  typedef void (*awdl_peer_cb)(struct awdl_peer *, void *arg);
 diff --git a/src/rx.c b/src/rx.c
-index 9c0d68e..0ae4feb 100644
+index 9c0d68e..cc9d335 100644
 --- a/src/rx.c
 +++ b/src/rx.c
 @@ -102,6 +102,8 @@ int awdl_handle_chanseq_tlv(struct awdl_peer *src, const struct buf *val,
@@ -1278,7 +1346,22 @@ index 9c0d68e..0ae4feb 100644
  		case AWDL_SYNCHRONIZATON_PARAMETERS_TLV:
  			return awdl_handle_sync_params_tlv(src, val, state, tsft);
  		case AWDL_CHAN_SEQ_TLV:
-@@ -306,8 +351,21 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
+@@ -280,6 +325,14 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
+ 
+ 	/* Update peer table */
+ 	status = awdl_peer_add(state->peers.peers, src, tsft, state->peer_cb, state->peer_cb_data);
++	if (status == PEERS_FULL) {
++		/* Said once per episode, not per frame: a flood is what fills the table. */
++		if (!state->peers_full_logged)
++			log_warn("awdl_action: peer table full (%d); ignoring new devices until some expire", AWDL_PEERS_MAX);
++		state->peers_full_logged = 1;
++		return RX_IGNORE;
++	}
++	state->peers_full_logged = 0;
+ 	if (status < 0) {
+ 		log_warn("awdl_action: could not add peer: %s (%d)", ether_ntoa(src), status);
+ 		return RX_IGNORE;
+@@ -306,8 +359,21 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
  	}
  
  	if (buf_len(frame) > 0) {
@@ -1302,7 +1385,7 @@ index 9c0d68e..0ae4feb 100644
  	}
  
  	if (subtype == AWDL_ACTION_MIF)
-@@ -374,15 +432,24 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+@@ -374,15 +440,24 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
  	read_be16(frame, 6, &ether_type);
  	buf_strip(frame, sizeof(struct awdl_data));
  
@@ -1334,7 +1417,7 @@ index 9c0d68e..0ae4feb 100644
  	(*out)++;
  
  	return RX_OK;
-@@ -390,12 +457,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+@@ -390,12 +465,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
  
  int awdl_rx_data_amsdu(const struct buf *frame, struct buf ***out, const struct ether_addr *src __attribute__((unused)),
                         const struct ether_addr *dst __attribute__((unused)), struct awdl_state *state) {
@@ -1352,7 +1435,7 @@ index 9c0d68e..0ae4feb 100644
  		READ_ETHER_ADDR(frame, 0, &dst_a);
  		READ_ETHER_ADDR(frame, 6, &src_a);
  		READ_BE16(frame, 12, &len_a);
-@@ -417,7 +488,8 @@ wire_error:
+@@ -417,7 +496,8 @@ wire_error:
  	return RX_TOO_SHORT;
  }
  
@@ -1362,7 +1445,7 @@ index 9c0d68e..0ae4feb 100644
  	struct ieee80211_radiotap_iterator iter;
  	int err;
  
-@@ -440,6 +512,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
+@@ -440,6 +520,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
  				case IEEE80211_RADIOTAP_DBM_ANTSIGNAL: /* https://www.radiotap.org/fields/Antenna%20signal.html */
  					if (rssi)
  						*rssi = *(signed char *) iter.this_arg;
@@ -1374,7 +1457,7 @@ index 9c0d68e..0ae4feb 100644
  				default:
  					/* ignore */
  					break;
-@@ -469,10 +546,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -469,10 +554,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	uint16_t fc, qosc; /* frame and QoS control */
  	signed char rssi;
  	uint64_t tsft;
@@ -1389,7 +1472,7 @@ index 9c0d68e..0ae4feb 100644
  		return RX_UNEXPECTED_FORMAT;
  	BUF_STRIP(frame, le16toh(((const struct ieee80211_radiotap_header *) buf_data(frame))->it_len));
  
-@@ -486,17 +565,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -486,17 +573,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	to = &ieee80211->addr1;
  	fc = le16toh(ieee80211->frame_control);
  
@@ -1586,7 +1669,7 @@ index 7fafab7..ec0c2f5 100644
 +
  #endif /* AWDL_SCHEDULE_H_ */
 diff --git a/src/state.c b/src/state.c
-index 6427612..d7fdf30 100644
+index 6427612..09ca2cc 100644
 --- a/src/state.c
 +++ b/src/state.c
 @@ -19,6 +19,7 @@
@@ -1597,7 +1680,7 @@ index 6427612..d7fdf30 100644
  
  #include "version.h"
  #include "state.h"
-@@ -55,18 +56,35 @@ void awdl_init_state(struct awdl_state *state, const char *hostname, const struc
+@@ -55,18 +56,36 @@ void awdl_init_state(struct awdl_state *state, const char *hostname, const struc
  
  	state->channel.enc = AWDL_CHAN_ENC_OPCLASS;
  	state->channel.master = chan;
@@ -1616,6 +1699,7 @@ index 6427612..d7fdf30 100644
  	awdl_peer_state_init(&state->peers);
  
  	awdl_stats_init(&state->stats);
++	state->peers_full_logged = 0;
 +
 +	state->tx_rate = AWDL_TX_RATE_BASIC;
 +	state->tx_mcs = -1;
@@ -1634,7 +1718,7 @@ index 6427612..d7fdf30 100644
  	stats->tx_action = 0;
  	stats->tx_data = 0;
  	stats->tx_data_unicast = 0;
-@@ -105,3 +123,99 @@ uint64_t clock_time_us() {
+@@ -105,3 +124,99 @@ uint64_t clock_time_us() {
  	}
  	return now_us;
  }
@@ -1735,7 +1819,7 @@ index 6427612..d7fdf30 100644
 +	return buf;
 +}
 diff --git a/src/state.h b/src/state.h
-index 3b33dd8..8e9f18b 100644
+index 3b33dd8..b82fae9 100644
 --- a/src/state.h
 +++ b/src/state.h
 @@ -41,11 +41,31 @@ struct awdl_stats {
@@ -1821,7 +1905,16 @@ index 3b33dd8..8e9f18b 100644
  	signed char rssi_grace; /* once discovered accept lower RSSI */
  
  	struct awdl_election_state election;
-@@ -104,4 +168,13 @@ unsigned int ieee80211_state_next_sequence_number(struct ieee80211_state *);
+@@ -82,6 +146,8 @@ struct awdl_state {
+ 	struct awdl_channel_state channel;
+ 	struct awdl_peer_state peers;
+ 	struct awdl_stats stats;
++	/* the peer table was full, and that was logged (rx.c) */
++	uint8_t peers_full_logged;
+ };
+ 
+ void awdl_stats_init(struct awdl_stats *stats);
+@@ -104,4 +170,13 @@ unsigned int ieee80211_state_next_sequence_number(struct ieee80211_state *);
  
  uint64_t clock_time_us();
  

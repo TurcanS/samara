@@ -15,6 +15,7 @@ mod out;
 mod owl;
 mod plan;
 mod radio;
+mod scan_guard;
 mod session;
 mod sys;
 

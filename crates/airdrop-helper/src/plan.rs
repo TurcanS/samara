@@ -4,12 +4,14 @@
 //! that otherwise only show on a radio: give it a fixture tree with `--root` and a file with
 //! OWL's usage strings with `--owl`.
 //!
-//! What it cannot know without trying, it assumes: the GO gets the width it asks for, and the
-//! active monitor interface can be created (on rtw89 it cannot, and OWL then runs on `awdlmon`).
+//! What it cannot know without trying, it assumes: the GO gets the width it asks for. Whether the
+//! card has an active monitor (rtw89 does not, and OWL then runs on `awdlmon`) it asks the kernel
+//! on a real system; with a fixture `--root` it assumes yes.
 
 use crate::args::{Mode, PlanArgs};
 use crate::owl;
-use crate::radio::{self, ACT_IFACE, GO_IFACE};
+use crate::radio::{self, ACT_IFACE, GO_IFACE, MON_IFACE};
+use crate::{nl80211, sys};
 use crate::session::wants_vht80;
 use airdrop_link::channel;
 use airdrop_link::driver::{Profile, Stations};
@@ -37,9 +39,14 @@ pub fn plan(a: &PlanArgs) -> ExitCode {
     let vht80 = borrow && !up.narrow && channel >= 36 && wants_vht80(up, channel) && radio::vht80_center(channel).is_some();
     let (stations, why) = if borrow { profile.stations(up.tx_agg, up.tx_sta) } else { (Stations::None, None) };
     let beacon = (borrow && profile.full_beacon(up.tx_agg)).then(|| binary.vht_ampdu_exp(up));
+    // The session falls back to the plain monitor interface when the active one cannot be made.
+    let active = (a.root == std::path::Path::new("/")).then(|| {
+        let wiphy = sys::phy_of(&up.iface).as_deref().and_then(sys::phy_index)?;
+        nl80211::Nl80211::open().ok()?.supports_active_monitor(wiphy).ok()
+    }).flatten();
     let launch = owl::Launch {
         args: up,
-        vif: ACT_IFACE,
+        vif: if active == Some(false) { MON_IFACE } else { ACT_IFACE },
         channel,
         borrow,
         vht80,
@@ -51,7 +58,7 @@ pub fn plan(a: &PlanArgs) -> ExitCode {
     let cmd = owl::command_line(&binary, &launch);
     println!("{}", json!({
         "state": "plan", "profile": profile, "mode": if borrow { "borrow" } else { "shared" }, "channel": channel,
-        "vht80": vht80, "stations": stations, "stations_why": why, "full_beacon": beacon.is_some(),
+        "vht80": vht80, "active_monitor": active, "stations": stations, "stations_why": why, "full_beacon": beacon.is_some(),
         "beacon_vht_ampdu_exp": beacon, "owl": cmd,
     }));
     ExitCode::SUCCESS

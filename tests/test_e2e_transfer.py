@@ -1075,7 +1075,7 @@ HELPER = Path(os.environ["AIRDROP_HELPER_BIN"]) if os.environ.get("AIRDROP_HELPE
 _OWL_USAGE = [b"-P wants 500..60000", b"DPS: single band", b"HT caps: 40 MHz", b"VHT caps: 80 MHz", b"-E wants 0..7",
               b"real-time bit set", b"DPS: infra channel", b"auto / auto-ht", b"-r wants", b"Block Ack: accepting",
               b"-p wants 1..100", b"Block Ack probe: asking", b"stations without Block Ack", b"stations: peers we send to",
-              b"-M wants 1..1000"]
+              b"-M wants 1..1000", b"-W wants 65536..16777216"]
 
 
 def _laptop(tmp: Path, driver: str, module: str | None = None, loaded: str | None = None, on_disk: str | None = None,
@@ -1167,6 +1167,12 @@ def test_an_older_owl_gets_only_the_options_it_knows(tmp_path):
     assert "-E" not in p["argv"].split() and "-G" not in p["argv"].split()
     assert p["beacon_vht_ampdu_exp"] == 3  # what an OWL without -E claims
     assert any("no -G" in w for w in p["owl"]["warnings"]) and any("no -E" in w for w in p["owl"]["warnings"])
+
+
+def test_send_buffer_experiment_reaches_owl_only_when_asked(tmp_path):
+    root = _laptop(tmp_path, "rtw89_8852be")
+    assert "-W" not in plan(tmp_path, root, "--mode", "borrow")["argv"].split()
+    assert "-W 1048576" in plan(tmp_path, root, "--mode", "borrow", "--owl-sndbuf", "1048576")["argv"]
 
 
 def test_shared_mode_never_registers_stations(tmp_path):

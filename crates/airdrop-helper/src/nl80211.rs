@@ -35,6 +35,9 @@ const ATTR_CHANNEL_WIDTH: u16 = 159;
 const ATTR_CENTER_FREQ1: u16 = 160;
 const ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
 const ATTR_SUPPORTED_IFTYPES: u16 = 32;
+const ATTR_FEATURE_FLAGS: u16 = 143;
+/// `NL80211_FEATURE_ACTIVE_MONITOR`: a monitor interface may acknowledge unicast to its address.
+const FEATURE_ACTIVE_MONITOR: u32 = 1 << 17;
 // nested
 const BAND_ATTR_FREQS: u16 = 1;
 const FREQ_ATTR_FREQ: u16 = 1;
@@ -191,6 +194,12 @@ impl Nl80211 {
             find(&m.attrs(), ATTR_SUPPORTED_IFTYPES)
                 .is_some_and(|t| t.children().iter().any(|c| u32::from(c.ty) == IFTYPE_MONITOR))
         }))
+    }
+
+    /// Can a monitor interface on this phy be active (`flags active`)? rtw89 cannot (2026-11-22).
+    pub fn supports_active_monitor(&mut self, wiphy: u32) -> io::Result<bool> {
+        let reply = self.sock.dump(CMD_GET_WIPHY, &Attrs::new().u32(ATTR_WIPHY, wiphy).flag(ATTR_SPLIT_WIPHY_DUMP))?;
+        Ok(reply.iter().any(|m| find(&m.attrs(), ATTR_FEATURE_FLAGS).and_then(|a| a.u32()).is_some_and(|f| f & FEATURE_ACTIVE_MONITOR != 0)))
     }
 
     /// Stop the scan (or scheduled scan) a `ScanEvent` announced.

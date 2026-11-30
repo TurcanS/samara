@@ -152,6 +152,7 @@ The level is reported in `up` (`api`); the client warns when it is lower than it
 | 11 (same number) | 2026-11-16 | Borrow mode also accepts channel **36** (an iPhone joined to a network on 36 mostly does not answer on 149; EXPERIMENTS C-2); `prefer` message |
 | 11 (same number) | 2026-11-30 | Monitor vifs get MTU 1600, so an OWL from the 2026-11-30 patch runs awdl0 at MTU 1500 (the iPhone's; 1450 before). Hidden `--vht-ampdu-exp 0-7` (OWL `-E`, default 7). Channel check reads OWL's log incrementally. Client unchanged; not yet on the radio (EXPERIMENTS "Code pass 2026-11-30") |
 | 11 (same number) | 2026-11-30 | Architecture pass: messages, channels, API level and the Wi-Fi driver profile live in `crates/airdrop-link` (shared with the client); `error` may carry `code: busy`; hidden `plan` subcommand; the GO beacon's VHT caps claim OWL's A-MPDU exponent; OWL is read before anything changes (a missing OWL now fails before Wi-Fi is paused). OWL command lines unchanged |
+| 11 (same number) | 2026-11-30 | Hidden `--owl-sndbuf BYTES` (OWL `-W`, experiment E-SNDBUF); `plan` reports `active_monitor` and the interface OWL would really use |
 
 ## 6. OWL log lines the helper reads
 

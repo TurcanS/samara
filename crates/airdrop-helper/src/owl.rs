@@ -211,6 +211,13 @@ pub fn command_line(owl: &Binary, l: &Launch) -> CommandLine {
         }
         Some((_, Stations::None)) | None => {}
     }
+    if let Some(bytes) = a.owl_sndbuf {
+        if owl.has(b"-W wants 65536..16777216") {
+            out.push(&["-W", &bytes.to_string()]);
+        } else {
+            out.warnings.push("the installed OWL has no -W: rebuild and reinstall it".into());
+        }
+    }
     if let Some(m) = a.election_metric {
         if owl.has(b"-M wants 1..1000") {
             out.push(&["-M", &m.to_string()]);

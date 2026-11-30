@@ -19,7 +19,8 @@
 
 use crate::args::{BleVersion, Mode, RadioLayout, Up};
 use crate::ble::{self, Advertiser};
-use crate::nl80211::{Nl80211, ScanEvents};
+use crate::nl80211::Nl80211;
+use crate::scan_guard::ScanGuard;
 use crate::nm::{self, Nm, Paused};
 use crate::out::{self, log, notice, warn};
 use crate::owl::{self, Owl};
@@ -30,9 +31,7 @@ use airdrop_link::driver::{Profile, Stations};
 use airdrop_link::msg::{self, Msg};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub use airdrop_link::HELPER_API;
@@ -286,12 +285,6 @@ type Result<T> = std::result::Result<T, Stop>;
 
 fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|e| Stop::Failed(e.to_string()))
-}
-
-struct ScanGuard {
-    stop: Arc<AtomicBool>,
-    stopped: Arc<AtomicU32>,
-    thread: JoinHandle<()>,
 }
 
 pub struct Session<'a> {
@@ -589,67 +582,6 @@ impl<'a> Session<'a> {
         self.nl.freq_is_no_ir(wiphy, sys::freq_of_channel(channel)).unwrap_or(false)
     }
 
-    // ---- scan guard ------------------------------------------------------------
-
-    /// Borrow mode, P2.7: while the station is disconnected something keeps scanning
-    /// (sweeps back to back, 2026-11-11), and each scanned channel takes the radio off the
-    /// AWDL channel for ~130 ms out of ~240. Stop every scan on our phy as it starts, whoever
-    /// asked for it. Ends in `down()`, before Wi-Fi reconnects (that needs its own scan).
-    fn start_scan_guard(&mut self, wiphy: u32) {
-        let (mut events, mut aborter) = match (ScanEvents::open(), Nl80211::open()) {
-            (Ok(e), Ok(a)) => (e, a),
-            (Err(e), _) | (_, Err(e)) => {
-                warn(&format!("scan guard not started ({e}): Wi-Fi scans will slow the transfer"));
-                return;
-            }
-        };
-        log("scan guard: stopping Wi-Fi scans while AirDrop has the radio");
-        // One may be running already (NetworkManager's after the disconnect ran 9 s into the
-        // session on 2026-11-12); "none running" is not an error.
-        if aborter.abort_scan(&self.args.iface).unwrap_or(false) {
-            log("scan guard: stopped the scan that was already running");
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::new(AtomicU32::new(0));
-        let (stop_t, stopped_t) = (stop.clone(), stopped.clone());
-        let iface = self.args.iface.clone();
-        let thread = std::thread::spawn(move || {
-            let mut errors = 0u32;
-            while !stop_t.load(Ordering::Relaxed) {
-                let batch = match events.poll() {
-                    Ok(b) => b,
-                    Err(e) => {
-                        // Events overflowed (ENOBUFS) or similar: we may have missed a scan
-                        // start, so stop whatever runs now and keep listening.
-                        errors += 1;
-                        if errors <= 5 {
-                            log(&format!("scan guard: event socket: {e}"));
-                        }
-                        let _ = aborter.abort_scan(&iface);
-                        std::thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-                };
-                for ev in batch.iter().filter(|e| e.wiphy == wiphy) {
-                    let res = aborter.stop_scan(ev);
-                    if stopped_t.fetch_add(1, Ordering::Relaxed) < 5 {
-                        let what = if ev.scheduled { "scheduled scan" } else { "scan" };
-                        log(&format!("scan guard: {what} on {:?} -> {res:?}", ev.target));
-                    }
-                }
-            }
-        });
-        self.guard = Some(ScanGuard { stop, stopped, thread });
-    }
-
-    fn stop_scan_guard(&mut self) {
-        if let Some(g) = self.guard.take() {
-            g.stop.store(true, Ordering::Relaxed);
-            let _ = g.thread.join();
-            log(&format!("scan guard: stopped {} scan(s)", g.stopped.load(Ordering::Relaxed)));
-        }
-    }
-
     // ---- modes -----------------------------------------------------------------
 
     /// Wi-Fi stays connected; AWDL shares its channel through the monitor pair.
@@ -738,7 +670,7 @@ impl<'a> Session<'a> {
         // the old settle wait and frame check were waiting out (P2.7; 2026-11-11 campus).
         let guard_first = !self.args.careful && !self.args.no_scan_guard;
         if guard_first {
-            self.start_scan_guard(wiphy);
+            self.guard = ScanGuard::start(&self.args.iface, wiphy);
         }
         self.borrow_mac = sys::mac_of(&self.args.iface);
         let want = sys::freq_of_channel(channel);
@@ -799,7 +731,7 @@ impl<'a> Session<'a> {
         }
         self.timing.mark("channel check");
         if !guard_first && !self.args.no_scan_guard {
-            self.start_scan_guard(wiphy);
+            self.guard = ScanGuard::start(&self.args.iface, wiphy);
         }
         self.start_owl(vif, channel)?;
         self.timing.mark("owl started");
@@ -895,7 +827,9 @@ impl<'a> Session<'a> {
         }
         self.enter(Phase::TearingDown);
         let started = Instant::now();
-        self.stop_scan_guard(); // first: reconnecting Wi-Fi needs a scan
+        if let Some(g) = self.guard.take() {
+            g.stop(); // first: reconnecting Wi-Fi needs a scan
+        }
         self.log_stations();
         if let Some(mut owl) = self.owl.take() {
             owl.stop();

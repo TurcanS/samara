@@ -1821,3 +1821,27 @@ old helper; the backpressure only by rebuilding OWL from the previous patch.
 - **The helper log in /run grew without end** with the background listener: moved to `.1` past 1 MiB at session start.
 - Reviewed, no change: OWL's TLV readers (bounds-checked; the chanseq copy fits `struct awdl_chan`), the mDNS parser
   (all reads checked), the rtw89 `awdl_ba` patch (length checks before every field, bounded queue, wiphy lock).
+
+### Code pass 2026-11-30, third round (no radio run) — **built; one experiment ready**
+- **OWL's peer table is bounded** (256). Any device in range becomes a peer with one action frame per made-up
+  address, and every valid one also gets a kernel neighbour entry; a full table is logged once and new devices wait
+  for old ones to expire (`-P`, 10 s).
+- **The scan guard is its own module** (`crates/airdrop-helper/src/scan_guard.rs`), out of `session.rs`.
+- **`airdrop-helper plan` asks the kernel for active monitor support** on a real system: on this rtw89 laptop it
+  now prints `-i awdlmon ... -g awdlgo`, the command line of the recorded sessions, byte for byte.
+- **Ready, E-SNDBUF: a larger injection socket buffer.** OWL `-W BYTES` (helper: hidden `--owl-sndbuf BYTES`;
+  unset = the kernel's default, as before). At the default (~212 KiB, some 80 frames of ~2.5 KiB truesize) the
+  socket fills ~4 ms after the iPhone leaves our channel at 30 MB/s, and mt76's TX ring (2048) never fills, so the
+  socket is what bounds how much the driver holds for the iPhone's return. Since round one OWL waits for room instead
+  of dropping, so this is about how fast a returning iPhone gets data, not about loss.
+  ```sh
+  H=$PWD/target/release; F=$PWD/probe/testfiles/big_buck_bunny_720p_h264.mov
+  NAME=send-sndbuf-default DUR=120 AIRDROP=$H/airdrop scripts/airdrop-trace.sh send --mode borrow -r iphone "$F"
+  NAME=send-sndbuf-1m DUR=120 AIRDROP=$H/airdrop AIRDROP_HELPER_ARGS="--owl-sndbuf 1048576" scripts/airdrop-trace.sh send --mode borrow -r iphone "$F"
+  grep -E 'send buffer|socket full' probe/sessions/*-send-sndbuf-1m/owl.log | head
+  ```
+  Prediction: `send buffer: 2097152 bytes` in owl.log; fewer `socket full` episodes per 5 s and the same or a higher
+  speed than the default run (30.6 MB/s on 11-16). Refuted if the speed drops or retries rise (frames held too long
+  go stale), or nothing changes (then the firmware, not the socket, is what holds frames back). Without the
+  aggregating driver build OWL's action frames share the hardware queue with plain data frames: there, also check
+  that the iPhone stays a peer (no `remove peer` mid-send).
