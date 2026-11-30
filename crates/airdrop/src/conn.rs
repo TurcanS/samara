@@ -85,11 +85,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 
     /// The next request or response head; `None` on a clean EOF between messages.
     pub async fn read_head(&mut self) -> Result<Option<Head>> {
+        // How far the buffer was searched for the blank line that ends a head: each read only
+        // searches what it added. Searching from the start every time made a head sent a byte
+        // at a time (one TLS record each) cost quadratic time, up to the 256 KiB limit.
+        let mut searched = 0usize;
         loop {
-            if let Some((head, used)) = http::parse_head(&self.buf, self.head_limit)? {
-                self.buf.advance(used);
-                return Ok(Some(head));
+            let from = searched.saturating_sub(3);
+            let ended = self.buf.get(from..).is_some_and(|b| b.windows(4).any(|w| w == b"\r\n\r\n"));
+            if ended || self.buf.len() > self.head_limit {
+                if let Some((head, used)) = http::parse_head(&self.buf, self.head_limit)? {
+                    self.buf.advance(used);
+                    return Ok(Some(head));
+                }
             }
+            searched = self.buf.len();
             if !self.fill().await? {
                 return if self.buf.iter().all(u8::is_ascii_whitespace) { Ok(None) } else { Err(ConnError::Closed) };
             }

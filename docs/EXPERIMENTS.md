@@ -1845,3 +1845,9 @@ old helper; the backpressure only by rebuilding OWL from the previous patch.
   go stale), or nothing changes (then the firmware, not the socket, is what holds frames back). Without the
   aggregating driver build OWL's action frames share the hardware queue with plain data frames: there, also check
   that the iPhone stays a peer (no `remove peer` mid-send).
+- (Same day, later.) **Receiver: a request head sent a byte at a time cost quadratic time.** `Conn::read_head`
+  searched the whole buffer for the end of the head after every read; with the 256 KiB limit and one TLS record
+  per byte, that is ~3·10¹⁰ comparisons per connection, from any device on the link, on up to 64 connections. It
+  now searches only what each read added. QA test `test_sender_that_trickles_its_request_a_byte_at_a_time_...`.
+  Reviewed, no change: the HTTP body decoder (chunk lines bounded, sizes checked) and NetworkManager's reconnect
+  (every step bounded; same access point, same network, any network, then auto-connect).

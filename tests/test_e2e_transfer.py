@@ -238,6 +238,24 @@ def _odc(name: str, data: bytes, mode: int = 0o100644) -> bytes:
         0, 1, mode, 0, 0, 1, 0, 0, len(n) + 1, len(data))) + n + b"\0" + data
 
 
+def test_sender_that_trickles_its_request_a_byte_at_a_time_is_still_answered(homes):
+    """Each byte its own TLS record, the blank line that ends the head split across reads, and a
+    padded head: the receiver must answer, and quickly (it once searched the whole head again
+    after every byte)."""
+    rx = Receiver(homes[0])
+    try:
+        with _raw_conn(rx.port) as s:
+            head = ("POST /Discover HTTP/1.1\r\nX-Pad: " + "a" * 20000 + "\r\nContent-Length: 0\r\n\r\n").encode()
+            started = time.monotonic()
+            for i in range(len(head)):
+                s.sendall(head[i:i + 1])
+            status, _ = _read_response(s)
+            assert status == 200
+            assert time.monotonic() - started < 20
+    finally:
+        rx.stop()
+
+
 def test_receiver_refuses_path_traversal_and_unasked_uploads(homes, tmp_path):
     rhome, _ = homes
     rx = Receiver(rhome, "--accept-all")
