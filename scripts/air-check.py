@@ -289,7 +289,9 @@ def main():
                          'drops or rewrites the rate of injected frames, e.g. stock mt7921e sends them at 1 Mbit/s '
                          'CCK; a No-IR channel: check `iw reg get` and `airdrop doctor`), or the peer never came to '
                          'our channel.')
-        elif sizes and sum(long_gaps) > 0.3 * span and statistics_median(sizes) <= 40:
+        # With aggregation (Block Ack agreed) the firmware sends A-MPDUs whose frames the monitor does not see one by
+        # one, so short bursts are what aggregated sending looks like here, not a symptom (2026-11-30, rtw89 build).
+        elif sizes and sum(long_gaps) > 0.3 * span and statistics_median(sizes) <= 40 and not owl.get('ba_agreed'):
             hints.append(f'Our frames leave in short bursts (typically {statistics_median(sizes)}) with long '
                          'silences while the peer is there. The driver or chip holds frames: on Realtek rtw89 this '
                          'was a peer without a station entry. Try AIRDROP_HELPER_ARGS=--tx-sta (stations without '

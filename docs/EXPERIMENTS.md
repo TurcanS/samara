@@ -1851,3 +1851,58 @@ old helper; the backpressure only by rebuilding OWL from the previous patch.
   now searches only what each read added. QA test `test_sender_that_trickles_its_request_a_byte_at_a_time_...`.
   Reviewed, no change: the HTTP body decoder (chunk lines bounded, sizes checked) and NetworkManager's reconnect
   (every step bounded; same access point, same network, any network, then auto-connect).
+
+### Code pass 2026-11-30 on the radio, first runs (20:29-20:30, home, RTL8852BE + our rtw89 build rebuilt for 7.3.6-arch1-1, borrow on 149 at 80 MHz; `20261130-202923-rx-exp3`, `20261130-203005-rx-exp7`) — **MTU 1500 confirmed; exponent 7 does not lift the iPhone's 64 KiB cap**
+- Install as in the entry's run steps; the rtw89 build for 7.3.6 applied the patch unchanged (`awdl_ba` present).
+  `airdrop doctor` and `airdrop-helper plan` agreed with the session: OWL started as
+  `-i awdlmon ... -G awdlgo` (plan's line), `-E 3` only in the control run.
+- **MTU 1500 works:** `awdl0: MTU 1500` in owl.log, MSS 1440 in both SYNs, the photo arrived intact.
+- **A-MPDU exponent:** one 2.8 MB HEIC per run (too small for a speed comparison: 0.4 s vs 0.1 s is TCP ramp-up).
+  Bursts from the iPhone (`bursts.py`, TSFT ≤ 30 µs apart): exp 3: 2,058 frames in 715 bursts, max **42**; exp 7:
+  2,076 frames in 69 bursts, median and max **42**. 42 frames of ~1,548 B is the 64 KiB cap again (43 at MTU 1450
+  before): the iPhone keeps it when we claim 1 MiB in TLV 0x11. Prediction "bursts reach 60-64" refuted on this
+  evidence. Its own HT TLV says A-MPDU factor 3 (64 KiB, the most HT can express); whether it takes the HT field or has
+  its own AWDL limit is open. Exponent 7 stays the default (harmless, matches the chips); not a lever.
+- Open: one run each way with a large item (a video of 100 MB or more) to confirm the 42 cap under load and compare
+  speed; then the send runs (`send-1130`, `send-sndbuf-1m`).
+- **Large items (20:32-20:37, `20261130-2032*-rx-exp3-big`, `-2033*-rx-exp7-big`, `-203553-rx-exp3-big`,
+  `-203624-rx-exp7-big`):**
+
+  | item | exp 3 (64 KiB claimed) | exp 7 (1 MiB claimed) |
+  |---|---|---|
+  | 32.6 MB video | 3.6 s, 9.1 MB/s | 4.4 s, 7.4 MB/s |
+  | 113.3 MB video | 13.1 s, 8.6 MB/s | 9.7 s, 11.7 MB/s |
+
+  No consistent difference (one run each, opposite signs). **Bytes per burst never exceed 65,535 in any run**
+  (max 65,222; 99 % 65,100), whatever we claim: the iPhone caps its A-MPDUs at 64 KiB itself. The 49-frame bursts of
+  the exp 3 113 MB run were 1,306-byte MPDUs (69,214 of them; 1,546 in every other run, why is open): 49 x ~1,330 B is
+  still under 64 KiB. **Refuted: the VHT A-MPDU exponent is not a lever.** Default stays 7 (no cost, what the chips claim).
+- Two attempts failed to transfer: `-203307-rx-exp7-big` (no request at all) and `-203423-rx-exp3-big` (/Ask
+  answered 200 twice, the iPhone closed both connections without /Upload).
+- **Speed is well under the 25.2 MB/s of E-RTW89 F1, and the cause is most likely the iPhone, not the build:**
+  in every large run the helper logged `channel hint: a peer is better met on channel 36` = the iPhone was joined to
+  the home network on 36 and gave 149 few slots (EXPERIMENTS C-2: take it off that network for every run). The two
+  failures fit C-2 as well. Next: the same video once with the iPhone off the home Wi-Fi (Control Center), to rule
+  out a regression from round one (MTU 1500, RX trimming); then the send runs.
+- **iPhone off the home Wi-Fi (20:39-20:41, `20261130-2039*`, `-2040*`, `-204117-rx-offwifi`):** run 1 still logged
+  `channel hint: ... channel 36` (the phone was back on the network or had not left it) and took 16.3 s (7.0 MB/s); run 2
+  answered /Ask and never uploaded; **run 3, no hint: 113.3 MB in 6.2 s = 18.3 MB/s**, `tx bitrate 866.7 MBit/s VHT-MCS 9
+  80MHz`. So receive is where it was (E-RTW89 F1: 25.2 MB/s on 417 MB, a size that hides more of the ramp-up), and
+  C-2 is confirmed once more: joined to 36, 7-12 MB/s and failures; off it, 18 MB/s at once. Read the channel hint
+  before reading a speed.
+- **Send, E-SNDBUF (20:41-20:43, `20261130-204159-send-1130`, `-204238-send-sndbuf-1m`), 416.8 MB each:**
+
+  | | default socket buffer | `--owl-sndbuf 1048576` (granted 2,097,152) |
+  |---|---|---|
+  | time, speed | 14.2 s, 29.3 MB/s | 14.0 s, 29.7 MB/s |
+  | waits for a full socket (episodes) | 2,441 | 1 |
+  | `unable to inject` (action/multicast frames, which still wait 40 ms and drop) | 4 | 0 |
+  | station: tx failed / retries | 0 / 0 | 2 / 0, VHT-MCS 9 80 MHz both |
+
+  Round one's backpressure holds on the radio: **no unicast frame dropped** (the 4 drops were MIF/PSF/mDNS, which keep
+  the old wait). The larger buffer removes the waits and the drops but not the time: **the socket is not what bounds
+  send** (same 29-30 MB/s). Not made the default (one run each, no gain); harmless if used.
+- Both sends were traced; E-RTW89 F1's 40.5 MB/s was a plain `airdrop send` (no tcpdump writing 417 MB of awdl0 and
+  monitor traffic beside it). A plain send is the comparison still owed before calling 29-30 a regression.
+- `air-check.py` told aggregated sends "our frames leave in short bursts": the monitor does not see A-MPDU frames one
+  by one. That hint is now skipped when Block Ack was agreed.
