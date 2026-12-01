@@ -8,7 +8,6 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 readme = "README.md"
 repository = "https://github.com/TurcanS/samara"
-homepage = "https://github.com/TurcanS/samara"
 keywords = ["airdrop", "awdl", "linux", "wifi"]
 categories = ["command-line-utilities", "network-programming"]
 publish = false

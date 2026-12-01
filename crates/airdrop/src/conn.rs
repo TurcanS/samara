@@ -92,11 +92,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         loop {
             let from = searched.saturating_sub(3);
             let ended = self.buf.get(from..).is_some_and(|b| b.windows(4).any(|w| w == b"\r\n\r\n"));
-            if ended || self.buf.len() > self.head_limit {
-                if let Some((head, used)) = http::parse_head(&self.buf, self.head_limit)? {
-                    self.buf.advance(used);
-                    return Ok(Some(head));
-                }
+            if (ended || self.buf.len() > self.head_limit)
+                && let Some((head, used)) = http::parse_head(&self.buf, self.head_limit)?
+            {
+                self.buf.advance(used);
+                return Ok(Some(head));
             }
             searched = self.buf.len();
             if !self.fill().await? {
