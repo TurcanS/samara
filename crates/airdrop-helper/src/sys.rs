@@ -143,13 +143,21 @@ pub fn mount_debugfs() -> io::Result<()> {
     let target = std::ffi::CString::new(DEBUGFS).expect("no NUL");
     // SAFETY: all pointers are valid NUL-terminated strings; data is null.
     let rc = unsafe { libc::mount(src.as_ptr(), target.as_ptr(), c"debugfs".as_ptr(), 0, std::ptr::null()) };
-    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn umount(path: &str) -> io::Result<()> {
     let target = std::ffi::CString::new(path).expect("no NUL");
     // SAFETY: valid NUL-terminated string.
-    if unsafe { libc::umount(target.as_ptr()) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if unsafe { libc::umount(target.as_ptr()) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 // ---- processes ----
@@ -177,6 +185,101 @@ pub fn command(program: &str) -> Command {
         });
     }
     cmd
+}
+
+/// The uid and gid of `name` from the user database; `None` if it has none or it is root.
+pub fn user_ids(name: &str) -> Option<(u32, u32)> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    // SAFETY: passwd is plain old data; all-zero is valid before getpwnam_r fills it.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call; buf outlives the strings pw points into.
+    let rc = unsafe { libc::getpwnam_r(cname.as_ptr(), &raw mut pw, buf.as_mut_ptr(), buf.len(), &raw mut found) };
+    (rc == 0 && !found.is_null() && pw.pw_uid != 0 && pw.pw_gid != 0).then_some((pw.pw_uid, pw.pw_gid))
+}
+
+/// Who a child runs as and what it may do, set between fork and exec (`confine`).
+#[derive(Clone, Copy, Debug)]
+pub struct Confinement {
+    pub uid: u32,
+    pub gid: u32,
+    /// Capabilities kept (bit = capability number), as permitted, effective, inheritable and
+    /// ambient: a non-root program without file capabilities keeps exactly its ambient set
+    /// across exec. Everything else leaves the bounding set.
+    pub caps: u64,
+    /// RLIMIT_NOFILE.
+    pub max_files: u64,
+    /// RLIMIT_FSIZE: the most it may write to a file (its log); SIGXFSZ is ignored, so a write
+    /// past it fails instead of killing it.
+    pub max_file_size: u64,
+}
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const CAP_VERSION_3: u32 = 0x2008_0522;
+
+/// Start `cmd` as `c.uid`/`c.gid` with no supplementary groups, only `c.caps`, no new
+/// privileges, no core dumps, no descriptors besides stdin/stdout/stderr, and its own System V
+/// IPC namespace. Root (the helper) does it in the child before exec; a step that fails makes
+/// the spawn fail, so the program never runs with more than this.
+pub fn confine(cmd: &mut Command, c: Confinement) {
+    // SAFETY: the closure runs in the forked child before exec and only makes system calls
+    // (async-signal-safe); it touches no memory shared with the parent's other threads.
+    unsafe {
+        cmd.pre_exec(move || {
+            let check = |rc: libc::c_long| if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
+            // Descriptors the helper inherited or opened without close-on-exec stay behind.
+            // (Pre-5.11 kernels lack close_range: everything the helper opens is close-on-exec.)
+            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC);
+            let limit = |res, n: u64| {
+                let l = libc::rlimit { rlim_cur: n, rlim_max: n };
+                check(libc::setrlimit(res, &raw const l).into())
+            };
+            limit(libc::RLIMIT_CORE, 0)?;
+            limit(libc::RLIMIT_NOFILE, c.max_files)?;
+            limit(libc::RLIMIT_FSIZE, c.max_file_size)?;
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            // Nothing to share through System V IPC with other processes of the same user (best
+            // effort: a kernel without IPC namespaces refuses, and OWL uses no IPC anyway).
+            libc::unshare(libc::CLONE_NEWIPC);
+            check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
+            for cap in 0..64u32 {
+                if c.caps & (1 << cap) == 0
+                    && libc::prctl(libc::PR_CAPBSET_DROP, libc::c_ulong::from(cap), 0, 0, 0) < 0
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL)
+                {
+                    return Err(io::Error::last_os_error()); // EINVAL: past the kernel's last capability
+                }
+            }
+            // Raw system calls: in the child of a threaded process glibc's wrappers would try
+            // to change the credentials of threads that only exist in the parent.
+            check(libc::syscall(libc::SYS_setgroups, 0, std::ptr::null::<libc::gid_t>()))?;
+            check(libc::syscall(libc::SYS_setresgid, c.gid, c.gid, c.gid))?;
+            check(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0).into())?;
+            check(libc::syscall(libc::SYS_setresuid, c.uid, c.uid, c.uid))?;
+            let mut header = CapHeader { version: CAP_VERSION_3, pid: 0 };
+            let word = |w: u64| CapData { effective: w as u32, permitted: w as u32, inheritable: w as u32 };
+            let data = [word(c.caps), word(c.caps >> 32)];
+            check(libc::syscall(libc::SYS_capset, &raw mut header, data.as_ptr()))?;
+            for cap in (0..64u32).filter(|cap| c.caps & (1 << cap) != 0) {
+                check(libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, libc::c_ulong::from(cap), 0, 0).into())?;
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Run a short tool to completion (10 s at most, then it is killed); returns
@@ -260,13 +363,7 @@ pub const LOCK_FILE: &str = "/run/airdrop-helper.lock";
 /// let any user hold it and block every session.
 pub fn lock_session() -> io::Result<Option<fs::File>> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(LOCK_FILE)?;
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(LOCK_FILE)?;
     // A file left by someone else, or with other modes, is taken back.
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     // SAFETY: fchown on an fd we own; root:root.
@@ -278,7 +375,11 @@ pub fn lock_session() -> io::Result<Option<fs::File>> {
         return Ok(Some(file));
     }
     let e = io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(e) }
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(e)
+    }
 }
 
 /// SIGTERM, wait up to `grace`, then SIGKILL.
@@ -295,12 +396,75 @@ pub fn terminate(pid: u32, grace: std::time::Duration) {
 
 /// Is `pid` running one of the OWL install paths? (Pids get reused: never signal on the number alone.)
 pub fn is_owl(pid: u32) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe"))
-        .is_ok_and(|p| OWL_PATHS.iter().any(|o| p.to_string_lossy().trim_end_matches(" (deleted)") == *o))
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| OWL_PATHS.iter().any(|o| p.to_string_lossy().trim_end_matches(" (deleted)") == *o))
 }
 
 /// Every running OWL, whether or not we still have it on record.
 pub fn find_owl_pids() -> Vec<u32> {
     let Ok(dir) = fs::read_dir("/proc") else { return vec![] };
     dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()).filter(|&pid| is_owl(pid)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `confine` as the helper applies it to OWL, without root: the test reruns itself in a user
+    /// namespace where it is root with uids 1-65536 mapped (`unshare --map-auto`, from
+    /// /etc/subuid), confines a shell to 65534 with CAP_NET_ADMIN and CAP_NET_RAW, and reads
+    /// what the shell got. Skipped where unprivileged user namespaces or subordinate ids are missing.
+    #[test]
+    fn confine_runs_a_child_as_nobody_with_two_capabilities() {
+        const INNER: &str = "AIRDROP_CONFINE_TEST";
+        if std::env::var_os(INNER).is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let out = Command::new("unshare")
+                .args(["--user", "--map-root-user", "--map-auto"])
+                .arg(exe)
+                .args(["--exact", "sys::tests::confine_runs_a_child_as_nobody_with_two_capabilities", "--nocapture"])
+                .env(INNER, "1")
+                .output();
+            let Ok(out) = out else { return eprintln!("skipped: no unshare") };
+            let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            if text.contains("skipped:") || (!out.status.success() && !text.contains("test sys::tests")) {
+                return eprintln!("skipped: {}", text.lines().next().unwrap_or("no user namespace"));
+            }
+            assert!(out.status.success(), "{text}");
+            return;
+        }
+        // SAFETY: getuid has no preconditions.
+        if unsafe { libc::getuid() } != 0 {
+            return println!("skipped: not root in the namespace");
+        }
+        // A descriptor without close-on-exec, as one inherited from pkexec's caller would be.
+        // (Number 50: ls's own directory descriptor takes the lowest free one.)
+        // SAFETY: plain open(2) and dup2(2); the descriptors are left to the process.
+        let stray = unsafe { libc::dup2(libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY), 50) };
+        assert_eq!(stray, 50);
+        let mut cmd = command("/bin/sh");
+        cmd.args([
+            "-c",
+            "grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status; \
+                         grep -E '^Max (open files|file size|core file size) ' /proc/self/limits; ls /proc/self/fd",
+        ]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        confine(&mut cmd, Confinement { uid: 65534, gid: 65534, caps: (1 << 12) | (1 << 13), max_files: 64, max_file_size: 1 << 20 });
+        let out = cmd.output().expect("spawn the confined shell");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{name}:"))).map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "));
+        assert_eq!(field("Uid").as_deref(), Some("65534 65534 65534 65534"), "{text}");
+        assert_eq!(field("Gid").as_deref(), Some("65534 65534 65534 65534"), "{text}");
+        assert_eq!(field("Groups").as_deref(), Some(""), "{text}");
+        for set in ["CapPrm", "CapEff", "CapAmb", "CapBnd"] {
+            assert_eq!(field(set).as_deref(), Some("0000000000003000"), "{set}: {text}");
+        }
+        assert_eq!(field("NoNewPrivs").as_deref(), Some("1"), "{text}");
+        let limit = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).and_then(|v| v.split_whitespace().next()).map(str::to_string);
+        assert_eq!(limit("Max open files").as_deref(), Some("64"), "{text}");
+        assert_eq!(limit("Max file size").as_deref(), Some("1048576"), "{text}");
+        assert_eq!(limit("Max core file size").as_deref(), Some("0"), "{text}");
+        let fds: Vec<&str> = text.lines().filter(|l| l.chars().all(|c| c.is_ascii_digit())).collect();
+        assert!(!fds.contains(&stray.to_string().as_str()), "fd {stray} reached the child: {text}");
+    }
 }

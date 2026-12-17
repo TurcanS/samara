@@ -2,7 +2,8 @@
 //! cpio stream (odc or newc) as it arrives, and write files under the download folder.
 //!
 //! Safety rules, in the order they apply to each entry:
-//! 1. an absolute name or a `..` component rejects the whole transfer;
+//! 1. an absolute name, a `..` component, a NUL or more than 128 components rejects the
+//!    whole transfer;
 //! 2. the /Ask `FileBomPath`s cut away the sender's folders above each announced item;
 //! 3. leading `NSIRD_*` / `PHMediaFormatConversionRequest-*` staging folders are dropped;
 //! 4. `._*` AppleDouble files, `__MACOSX`, symlinks, devices and the root `.` are skipped;
@@ -12,6 +13,9 @@
 //!    name only when complete, by hard link (never overwriting: `name (1).ext`);
 //! 7. `abort()` (or dropping an unfinished extractor) removes everything this transfer
 //!    created, including items already published.
+//!
+//! Work per entry stays bounded: folder depth (above), name clashes resume where the last
+//! one stopped, and what is remembered for rule 7 is capped (`MAX_REMEMBERED`).
 
 use crate::cpio::{DVZIP_BLOCK, DVZIP_STORED, MAGIC_NEWC, MAGIC_NEWC_CRC, MAGIC_ODC, NEWC_HEADER, ODC_HEADER, TRAILER};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -27,6 +31,15 @@ use std::time::{Duration, UNIX_EPOCH};
 const MAX_DVZIP_BLOCK: usize = 8 << 20;
 const MAX_NAME: usize = 4096;
 const MAX_MEMBERS: usize = 10_000;
+/// Path components in one archive name. Every component can become a folder, and creating
+/// or checking a folder costs the kernel a walk over all the components above it: a 4 KiB
+/// name of 2000 one-letter folders took 0.4 s of CPU and 4 MiB of memory to unpack. iOS
+/// names are 7 deep (staging folders included); 128 leaves room for any real folder tree.
+const MAX_DEPTH: usize = 128;
+/// Bytes of paths one transfer remembers so it can remove what it wrote (files, folders,
+/// names it found taken): bounds memory for an archive of very many small items while
+/// leaving room for about half a million files at ordinary path lengths.
+const MAX_REMEMBERED: usize = 64 << 20;
 /// Input slice fed to gzip at a time: bounds what one call can inflate to (~1000:1).
 const GZIP_SLICE: usize = 16 * 1024;
 
@@ -83,16 +96,17 @@ enum Container {
     Sniffing(Vec<u8>),
     Raw,
     Gzip(Box<flate2::write::MultiGzDecoder<Out>>),
-    Dvzip { header: Vec<u8>, need: usize, stored: bool, block: Vec<u8> },
+    Dvzip {
+        header: Vec<u8>,
+        need: usize,
+        stored: bool,
+        block: Vec<u8>,
+    },
 }
 
 impl Container {
     fn new(dvzip: bool) -> Self {
-        if dvzip {
-            Self::Dvzip { header: Vec::with_capacity(4), need: 0, stored: false, block: Vec::new() }
-        } else {
-            Self::Sniffing(Vec::new())
-        }
+        if dvzip { Self::Dvzip { header: Vec::with_capacity(4), need: 0, stored: false, block: Vec::new() } } else { Self::Sniffing(Vec::new()) }
     }
 
     /// Decode `data`, handing every piece of cpio stream to `sink`.
@@ -103,11 +117,7 @@ impl Container {
                 return Ok(());
             }
             let head = std::mem::take(head);
-            *self = if head[..2] == [0x1f, 0x8b] {
-                Self::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Out::default())))
-            } else {
-                Self::Raw
-            };
+            *self = if head[..2] == [0x1f, 0x8b] { Self::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Out::default()))) } else { Self::Raw };
             return self.feed(&head, sink);
         }
         match self {
@@ -115,15 +125,20 @@ impl Container {
             Self::Raw => sink(data),
             Self::Gzip(d) => {
                 for piece in data.chunks(GZIP_SLICE) {
-                    d.write_all(piece).map_err(|e| unsafe_archive(format!("bad gzip stream: {e}")))?;
                     // flate2 hands output on one write late; without the flush the archive's
                     // trailer can sit in the decoder until the body ends, while a sender that
                     // withholds its last chunk until our reply (iOS 26+) waits for us.
-                    d.flush().map_err(|e| unsafe_archive(format!("bad gzip stream: {e}")))?;
+                    let written = d.write_all(piece);
+                    // Flush after an error too: flate2 hands on its buffered output before
+                    // anything else, so what decoded before a corrupt byte still reaches the
+                    // parser. It may complete the archive, as it does when the corrupt bytes
+                    // come in a later read (found by fuzz/container).
+                    let flushed = d.flush();
                     let out = std::mem::take(&mut d.get_mut().0);
                     if !out.is_empty() {
                         sink(&out)?;
                     }
+                    written.and(flushed).map_err(|e| unsafe_archive(format!("bad gzip stream: {e}")))?;
                 }
                 Ok(())
             }
@@ -204,22 +219,27 @@ fn lexists(p: &Path) -> bool {
 /// Names tried per item before giving up (`name (1).ext` ... `name (10000).ext`).
 const MAX_RENAMES: u32 = 10_000;
 
-/// `parent/name`, or `parent/stem (n).ext` with the first free n.
-fn unique(parent: &Path, name: &[u8]) -> Result<PathBuf> {
+/// `parent/name`, or `parent/stem (n).ext` with the first free n. `taken` holds, per name,
+/// the last n this transfer found free: without it, many entries with one name tried every
+/// taken n again each time (3000 copies of one name took 4 s, quadratic in the copies).
+fn unique(parent: &Path, name: &[u8], taken: &mut HashMap<PathBuf, u32>) -> Result<PathBuf> {
     let candidate = parent.join(OsStr::from_bytes(name));
-    if !lexists(&candidate) {
+    let last = taken.get(&candidate).copied();
+    if last.is_none() && !lexists(&candidate) {
         return Ok(candidate);
     }
     let (stem, ext) = split_ext(name);
-    (1..=MAX_RENAMES)
-        .map(|i| {
-            let mut n = stem.to_vec();
-            n.extend_from_slice(format!(" ({i})").as_bytes());
-            n.extend_from_slice(ext);
-            parent.join(OsStr::from_bytes(&n))
-        })
-        .find(|c| !lexists(c))
-        .ok_or_else(|| ExtractError::Io(io::Error::other(format!("no free name for {} in {}", candidate.display(), parent.display()))))
+    for i in last.unwrap_or(0) + 1..=MAX_RENAMES {
+        let mut n = stem.to_vec();
+        n.extend_from_slice(format!(" ({i})").as_bytes());
+        n.extend_from_slice(ext);
+        let c = parent.join(OsStr::from_bytes(&n));
+        if !lexists(&c) {
+            taken.insert(candidate, i);
+            return Ok(c);
+        }
+    }
+    Err(ExtractError::Io(io::Error::other(format!("no free name for {} in {}", candidate.display(), parent.display()))))
 }
 
 fn components(path: &[u8]) -> Vec<Vec<u8>> {
@@ -294,7 +314,13 @@ pub struct Extractor {
     pending: Option<Pending>,
     top: HashMap<Vec<u8>, PathBuf>,
     created_files: Vec<PathBuf>,
-    created_dirs: Vec<PathBuf>,
+    /// Folders created, as (deepest folder, how many levels up to it were created): one path
+    /// per entry, not one per level, which grew with the square of the depth.
+    created_dirs: Vec<(PathBuf, usize)>,
+    /// Names found taken, for `unique` and the partial names.
+    taken: HashMap<PathBuf, u32>,
+    /// Path bytes held in the three above, against `MAX_REMEMBERED`.
+    remembered: usize,
     saved: Vec<PathBuf>,
     members: Vec<Member>,
     bytes_written: u64,
@@ -326,6 +352,8 @@ impl Extractor {
             top: HashMap::new(),
             created_files: vec![],
             created_dirs: vec![],
+            taken: HashMap::new(),
+            remembered: 0,
             saved: vec![],
             members: vec![],
             bytes_written: 0,
@@ -358,7 +386,9 @@ impl Extractor {
         let mut container = std::mem::replace(&mut self.container, Container::Raw);
         let result = container.feed(data, &mut |cpio| self.consume(cpio));
         self.container = container;
-        result
+        // Bytes after the trailer are ignored whatever they are, also when they came in the
+        // same read as the trailer: the answer must not depend on how TCP split the body.
+        if self.is_done() { Ok(()) } else { result }
     }
 
     /// The body ended: the archive must be complete. Keeps the files.
@@ -382,8 +412,11 @@ impl Extractor {
         for p in self.created_files.drain(..).rev() {
             let _ = fs::remove_file(p);
         }
-        for d in self.created_dirs.drain(..).rev() {
-            let _ = fs::remove_dir(d);
+        for (mut d, levels) in self.created_dirs.drain(..).rev() {
+            for _ in 0..levels {
+                let _ = fs::remove_dir(&d);
+                d.pop();
+            }
         }
         self.saved.clear();
     }
@@ -514,9 +547,15 @@ impl Extractor {
         if name.starts_with(b"/") {
             return Err(unsafe_archive(format!("absolute path in archive: {shown:?}")));
         }
+        if name.contains(&0) {
+            return Err(unsafe_archive(format!("NUL inside an archive name: {shown:?}")));
+        }
         let mut parts = components(name);
         if parts.iter().any(|p| p == b"..") {
             return Err(unsafe_archive(format!("path traversal in archive: {shown:?}")));
+        }
+        if parts.len() > MAX_DEPTH {
+            return Err(unsafe_archive(format!("archive name more than {MAX_DEPTH} folders deep")));
         }
         // Several items from different apps' staging areas arrive under the iPhone's own
         // folder tree (2026-11-12: "Containers/Data/PluginKitPlugin/<UUID>/tmp/NSIRD_x/" and
@@ -553,9 +592,13 @@ impl Extractor {
         let base = match self.top.get(&top) {
             Some(b) => b.clone(),
             None => {
-                let b = unique(&self.dest, &top)?;
-                self.make_dir(&b, true)?;
+                let dest = self.dest.clone();
+                let b = self.unique(&dest, &top)?;
+                fs::DirBuilder::new().mode(0o755).create(&b)?;
+                self.created_dirs.push((b.clone(), 1));
+                self.saved.push(b.clone());
                 self.top.insert(top, b.clone());
+                self.remember(b.as_os_str().len())?;
                 b
             }
         };
@@ -569,26 +612,56 @@ impl Extractor {
         self.open_file(&parent, &file, false)
     }
 
-    fn make_dir(&mut self, path: &Path, top_level: bool) -> Result<()> {
-        fs::DirBuilder::new().mode(0o755).create(path)?;
-        self.created_dirs.push(path.to_path_buf());
-        if top_level {
-            self.saved.push(path.to_path_buf());
+    /// Count `bytes` of path against `MAX_REMEMBERED`.
+    fn remember(&mut self, bytes: usize) -> Result<()> {
+        self.remembered += bytes;
+        if self.remembered > MAX_REMEMBERED {
+            return Err(unsafe_archive("archive holds too many items"));
         }
         Ok(())
     }
 
+    fn unique(&mut self, parent: &Path, name: &[u8]) -> Result<PathBuf> {
+        let before = self.taken.len();
+        let path = unique(parent, name, &mut self.taken)?;
+        if self.taken.len() > before {
+            self.remember(path.as_os_str().len())?;
+        }
+        Ok(path)
+    }
+
     fn make_parents(&mut self, base: &Path, parts: &[Vec<u8>]) -> Result<PathBuf> {
         let mut cur = base.to_path_buf();
+        let mut made = 0;
         for p in parts {
             cur.push(OsStr::from_bytes(p));
-            match fs::symlink_metadata(&cur) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => return Err(unsafe_archive(format!("path conflict in archive at {}", cur.display()))),
-                Err(_) => self.make_dir(&cur, false)?,
+            // Below a folder created just now nothing exists yet: no need to look.
+            if made == 0 {
+                match fs::symlink_metadata(&cur) {
+                    Ok(m) if m.is_dir() => continue,
+                    Ok(_) => return Err(unsafe_archive(format!("path conflict in archive at {}", cur.display()))),
+                    Err(_) => {}
+                }
             }
+            if let Err(e) = fs::DirBuilder::new().mode(0o755).create(&cur) {
+                cur.pop();
+                self.record_dirs(cur, made);
+                return Err(e.into());
+            }
+            made += 1;
+        }
+        if made > 0 {
+            self.record_dirs(cur.clone(), made);
+            self.remember(cur.as_os_str().len())?;
         }
         Ok(cur)
+    }
+
+    /// `levels` folders were created, ending at `deepest`.
+    fn record_dirs(&mut self, deepest: PathBuf, levels: usize) {
+        if levels > 0 {
+            self.created_dirs.push((deepest, levels));
+        }
     }
 
     fn open_file(&mut self, parent: &Path, name: &[u8], top_level: bool) -> Result<()> {
@@ -601,7 +674,11 @@ impl Extractor {
         if base.len() > 240 {
             base = OsString::from(".airdrop-part");
         }
-        for n in 0u32.. {
+        // Entries can publish files that look like partial names: start after the last
+        // one found taken, or each clash would try them all again.
+        let key = parent.join(&base);
+        let first = self.taken.get(&key).map_or(0, |n| n + 1);
+        for n in first.. {
             let mut candidate = base.clone();
             if n > 0 {
                 candidate.push(format!(".{n}"));
@@ -609,10 +686,14 @@ impl Extractor {
             let part = parent.join(&candidate);
             match OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW).open(&part) {
                 Ok(file) => {
+                    let bytes = part.as_os_str().len();
                     self.created_files.push(part);
                     let slot = self.created_files.len() - 1;
                     self.pending = Some(Pending { file, slot, parent: parent.to_path_buf(), name: name.to_vec(), top_level });
-                    return Ok(());
+                    if n > 0 && self.taken.insert(key, n).is_none() {
+                        self.remember(bytes)?;
+                    }
+                    return self.remember(bytes);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -625,7 +706,7 @@ impl Extractor {
     fn publish(&mut self, slot: usize, parent: &Path, name: &[u8], top_level: bool) -> Result<()> {
         let part = self.created_files[slot].clone();
         let fin = loop {
-            let fin = unique(parent, name)?;
+            let fin = self.unique(parent, name)?;
             match fs::hard_link(&part, &fin) {
                 Ok(()) => {
                     fs::remove_file(&part)?;
@@ -657,5 +738,48 @@ impl Drop for Extractor {
         if !self.kept {
             self.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(name: &[u8], mode: u32, data: &[u8]) -> Vec<u8> {
+        let mut h =
+            format!("070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}", 0, 0, mode, 0, 0, 1, 0, 0, name.len() + 1, data.len()).into_bytes();
+        h.extend_from_slice(name);
+        h.push(0);
+        h.extend_from_slice(data);
+        h
+    }
+
+    /// Past `MAX_REMEMBERED` bytes of paths the transfer is refused, and what it wrote goes.
+    #[test]
+    fn remembered_paths_are_capped() {
+        let dest = std::env::temp_dir().join(format!("airdrop-proto-unit-{}", std::process::id()));
+        fs::create_dir_all(&dest).unwrap();
+        let mut ex = Extractor::new(&dest, false, &["./d".into()], &["d".into()]);
+        ex.feed(&member(b"./d/a", 0o100644, b"a")).unwrap();
+        assert!(ex.remembered > 0 && ex.remembered < 1000);
+        ex.remembered = MAX_REMEMBERED - 10;
+        let e = ex.feed(&member(b"./d/b", 0o100644, b"b")).unwrap_err();
+        assert!(matches!(&e, ExtractError::Unsafe(m) if m == "archive holds too many items"), "{e}");
+        drop(ex);
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "the refused transfer left files");
+        fs::remove_dir(&dest).unwrap();
+    }
+
+    #[test]
+    fn folder_chains_are_remembered_once_and_removed_bottom_up() {
+        let dest = std::env::temp_dir().join(format!("airdrop-proto-unit-chain-{}", std::process::id()));
+        fs::create_dir_all(&dest).unwrap();
+        let mut ex = Extractor::new(&dest, false, &[], &["d".into()]);
+        ex.feed(&member(b"./d/1/2/3/4/f", 0o100644, b"")).unwrap();
+        ex.feed(&member(b"./d/1/2/x/y", 0o040755, b"")).unwrap();
+        assert_eq!(ex.created_dirs, vec![(dest.join("d"), 1), (dest.join("d/1/2/3/4"), 4), (dest.join("d/1/2/x/y"), 2)]);
+        ex.abort();
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        fs::remove_dir(&dest).unwrap();
     }
 }

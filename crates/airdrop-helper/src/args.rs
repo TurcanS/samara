@@ -24,6 +24,11 @@ pub enum Cmd {
     /// the facts from a fixture tree instead of `/` (the QA tests).
     #[command(hide = true)]
     Plan(Box<PlanArgs>),
+    /// Can the card run an active monitor interface (shared mode needs one), as JSON
+    /// `{"available": true|false|null, "why": ...}`. No root; the client asks before choosing
+    /// a mode.
+    #[command(hide = true)]
+    Caps(IfaceArg),
 }
 
 #[derive(Args)]
@@ -34,6 +39,10 @@ pub struct PlanArgs {
     /// The OWL binary whose options count (default: the installed one).
     #[arg(long)]
     pub owl: Option<String>,
+    /// The channel the station is connected on, for the `auto` answer (default: asked from the
+    /// kernel with root `/`, not connected with a fixture).
+    #[arg(long)]
+    pub station: Option<u32>,
     #[command(flatten)]
     pub up: Up,
 }
@@ -46,7 +55,8 @@ pub struct IfaceArg {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum, Debug)]
 pub enum Mode {
-    /// Accepted for older clients: means shared.
+    /// Accepted for older clients: means shared (and is refused where shared is). The client
+    /// resolves its own `auto` before calling (`airdrop_link::driver::decide`).
     Auto,
     /// Wi-Fi stays up; AWDL uses its channel.
     Shared,
@@ -70,6 +80,27 @@ pub enum BorrowRadio {
     Go,
     /// Removed experiment (E0.9). Refused.
     Roc,
+}
+
+/// OWL's system-call allow-list (`-Z`, docs/OWL-SECURITY.md).
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum, Debug)]
+pub enum Seccomp {
+    /// A call outside the list ends OWL (SIGSYS) and is logged by the kernel.
+    Kill,
+    /// Calls outside the list go through and are logged: for checking a new machine or kernel.
+    Log,
+    /// No list.
+    Off,
+}
+
+impl Seccomp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kill => "kill",
+            Self::Log => "log",
+            Self::Off => "off",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum, Debug)]
@@ -123,6 +154,14 @@ pub struct Up {
     /// buffer in bytes (`-W`); unset, the kernel's default (~212 KiB).
     #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(65536..=16_777_216), value_name = "BYTES")]
     pub owl_sndbuf: Option<u32>,
+    /// OWL's system-call allow-list once it runs (`-Z`): kill (default), log (calls outside it
+    /// allowed and logged, for checking a new setup) or off. docs/OWL-SECURITY.md.
+    #[arg(long, hide = true, value_enum, default_value = "kill")]
+    pub owl_seccomp: Seccomp,
+    /// Debugging only: start OWL as root with every capability, as before 2026-12-16 (it still
+    /// leaves root, keeping CAP_NET_ADMIN, after its initialisation if it knows `-U`).
+    #[arg(long, hide = true)]
+    pub owl_root: bool,
     /// No 80 MHz: the GO at 40 MHz and HT caps only (API 9 behaviour).
     #[arg(long, hide = true, conflicts_with = "narrow")]
     pub ht40: bool,

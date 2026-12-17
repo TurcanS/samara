@@ -1,0 +1,4 @@
+# The account OWL (the AWDL daemon) runs as, with a group of the same name: no home, no
+# shell, owns nothing. airdrop-helper starts OWL as this user; without it, as the shared
+# nobody (docs/OWL-SECURITY.md). Installed as /usr/lib/sysusers.d/airdrop-owl.conf.
+u airdrop-owl - "AirDrop AWDL daemon (OWL)" - -

@@ -1,0 +1,12 @@
+# A new release usually adds a new path even during a package upgrade.
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/modules/*/vmlinuz
+
+[Action]
+Description = Checking AirDrop @family@ snapshots for incoming kernels...
+When = PreTransaction
+Exec = /usr/share/libalpm/scripts/airdrop-@family@-kernel
+NeedsTargets

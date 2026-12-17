@@ -1,21 +1,73 @@
-name: ci
-on:
-  push:
-    branches: [main]
-  pull_request:
+name: CI
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      fuzz: ${{ steps.targets.outputs.fuzz }}
     steps:
       - uses: actions/checkout@v5
-      - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config python3-pytest
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo build --release --locked
-      - name: QA suite (loopback, no radio)
-        run: python3 -m pytest -q
+          persist-credentials: false
+      - id: targets
+        run: |
+          if [[ -f fuzz/Cargo.toml || -f fuzz/owl/build.sh ]]; then echo 'fuzz=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Install build and test dependencies on the hosted runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libpcap-dev libev-dev libnl-3-dev libnl-genl-3-dev \
+            libnl-route-3-dev pkg-config libssl-dev zlib1g-dev openssl shellcheck python3-pytest
+          rustup component add clippy rustfmt
+          rustup toolchain install nightly-2026-11-03 --profile minimal
+      - id: rustc
+        run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-
+      - run: scripts/ci.sh
+        env:
+          PYTHON: /usr/bin/python3
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 20
+    steps:
+      - run: pacman -Syu --noconfirm --needed git namcap
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check packaging as an unprivileged user
+        run: |
+          work=$(mktemp -d)
+          cp -r packaging scripts "$work"
+          chown -R nobody "$work"
+          cd "$work"
+          runuser -u nobody -- env HOME="$work" bash scripts/ci.sh pkgbuild namcap
+
+  fuzz:
+    needs: checks
+    if: needs.checks.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libpcap-dev libev-dev libnl-3-dev libnl-genl-3-dev libnl-route-3-dev pkg-config
+          rustup toolchain install nightly-2026-11-03 --profile minimal
+          cargo install cargo-fuzz --locked
+          scripts/ci.sh fuzz

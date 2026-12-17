@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Service
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+Name=Send with AirDrop…
+MimeType=application/octet-stream;inode/directory;
+Actions=SendAirDrop;
+X-KDE-Protocol=file
+
+[Desktop Action SendAirDrop]
+Name=Send with AirDrop…
+Icon=folder-remote
+Exec=airdrop-tray --send %F

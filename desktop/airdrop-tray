@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""GTK front end to airdrop --json. The CLI owns every transfer and setting."""
+
+import signal
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk, Pango
+
+try:
+    from gi.repository import GLibUnix
+    signal_add = GLibUnix.signal_add
+except ImportError:  # older GLib
+    signal_add = GLib.unix_signal_add
+
+# In the source tree the module is adjacent, in packages it's private.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/airdrop"))
+from airdrop_client import Client
+
+APP_ID = "org.airdrop.Tray"
+ICON = "folder-remote"
+MODES = {"off": "Off", "listen": "Listen in background", "receive": "Visible now"}
+ANSWERS = {"accept": "Accept", "always": "Always", "decline": "Decline"}
+
+
+def button(title, callback, *args):
+    widget = Gtk.Button(label=title)
+    widget.connect("clicked", lambda _: callback(*args))
+    return widget
+
+
+def label(text=""):
+    return Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=45,
+                     wrap_mode=Pango.WrapMode.WORD_CHAR)
+
+
+def summary(items):
+    names = ", ".join(name[:100] for name in items[:3])
+    return names if len(items) <= 3 else f"{names} and {len(items) - 3} more"
+
+
+class Tray(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.client = Client(GLib.idle_add, self.changed)
+        self.prompts = {}
+        self.quitting = False
+        self.saved = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()  # closing the window leaves the tray running
+        self.build_window()
+        self.build_menu()
+        for name, handler in [("show", self.show), ("folder", self.open_folder)]:
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda a, target, fn=handler: fn())
+            self.add_action(action)
+        for name in ANSWERS:
+            action = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+            action.connect("activate", lambda a, target: self.client.answer(target.unpack(), a.get_name()))
+            self.add_action(action)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
+
+    def do_activate(self):
+        self.show()
+
+    def do_command_line(self, command):
+        if self.quitting:
+            return 1
+        args = command.get_arguments()[1:]
+        if args == ["--background"]:
+            return 0
+        self.show()
+        if args[:1] == ["--send"] and len(args) > 1:
+            paths = [command.create_file_for_arg(arg).get_path() for arg in args[1:]]
+            if all(paths):
+                self.client.send(paths)
+                return 0
+            self.message("Choose local files or folders.")
+            return 1
+        if args:
+            self.message("Usage: airdrop-tray [--background | --send FILE…]")
+            return 1
+        return 0
+
+    def build_menu(self):
+        self.indicator = Indicator.Indicator.new(APP_ID, ICON, Indicator.IndicatorCategory.APPLICATION_STATUS)
+        self.indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
+        menu = Gtk.Menu()
+        entries = [("Open AirDrop", self.show), ("Send files…", self.choose)]
+        entries.extend((title, lambda m=mode: self.visibility.set_active_id(m)) for mode, title in MODES.items())
+        entries.append(("Quit", self.stop))
+        for title, callback in entries:
+            item = Gtk.MenuItem(label=title)
+            item.connect("activate", lambda _, fn=callback: fn())
+            menu.append(item)
+        menu.show_all()
+        self.indicator.set_menu(menu)
+        self.menu = menu
+
+    def build_window(self):
+        self.window = Gtk.ApplicationWindow(application=self, title="AirDrop", default_width=400,
+                                            default_height=380, icon_name=ICON)
+        self.window.connect("delete-event", self.hide)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
+        self.window.add(box)
+        self.visibility = Gtk.ComboBoxText()
+        for key, title in MODES.items():
+            self.visibility.append(key, title)
+        self.visibility.set_active_id("off")
+        self.visibility.connect("changed", lambda combo: self.client.visibility(combo.get_active_id()))
+        box.add(self.visibility)
+        self.status = label("Receiving is off")
+        box.add(self.status)
+        box.add(label("Wi-Fi may pause while sending or visible."))
+        self.detail = label()
+        self.detail.set_selectable(True)
+        box.add(self.detail)
+        self.progress = Gtk.ProgressBar(show_text=True)
+        box.add(self.progress)
+        scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        scroll.add(self.rows)
+        box.pack_start(scroll, True, True, 0)
+        buttons = Gtk.Box(spacing=6)
+        self.send_button = button("Send files…", self.choose)
+        self.cancel = button("Cancel", self.client.stop_send)
+        self.folder = button("Open folder", self.open_folder)
+        for widget in [self.send_button, self.cancel, self.folder, button("Quit", self.stop)]:
+            buttons.add(widget)
+        box.add(buttons)
+        box.show_all()
+        self.progress.hide()
+        self.cancel.hide()
+        self.folder.hide()
+
+    def show(self):
+        self.window.present()
+
+    def hide(self, *_):
+        self.client.stop_send()
+        self.window.hide()
+        return True
+
+    def stop(self):
+        self.quitting = True
+        self.window.set_sensitive(False)
+        self.client.quit()
+
+    def choose(self):
+        self.show()
+        chooser = Gtk.FileChooserNative.new("Send with AirDrop", self.window,
+                                           Gtk.FileChooserAction.OPEN, "Choose", "Cancel")
+        chooser.set_select_multiple(True)
+        if chooser.run() == Gtk.ResponseType.ACCEPT:
+            self.client.send(chooser.get_filenames())
+        chooser.destroy()
+
+    def open_folder(self):
+        if self.saved:
+            try:
+                Gio.AppInfo.launch_default_for_uri(self.saved.absolute().as_uri(), None)
+            except GLib.Error as exc:
+                self.message(exc.message)
+
+    def notify(self, key, title, body, folder=False):
+        note = Gio.Notification.new(title)
+        note.set_body(body)
+        note.set_default_action("app.show")
+        if key in self.prompts:
+            note.set_priority(Gio.NotificationPriority.URGENT)
+            for decision, title in ANSWERS.items():
+                note.add_button_with_target(title, "app." + decision, GLib.Variant("s", key))
+        elif folder:
+            note.add_button("Open folder", "app.folder")
+        self.send_notification(key, note)
+
+    def message(self, text, folder=False):
+        self.detail.set_text(text)
+        self.notify("result", "AirDrop", text, folder)
+
+    def sync_questions(self):
+        for token in self.prompts.keys() - self.client.questions.keys():
+            self.withdraw_notification(token)
+            self.prompts.pop(token).destroy()
+        for token, ask in self.client.questions.items():
+            if token in self.prompts:
+                continue
+            sender = ask.get("sender") or "Unknown device"
+            title = f"AirDrop from {sender}"
+            items = [f["name"] + ("/" if f["dir"] else "") for f in ask["files"]] + ask["urls"]
+            warning = "Always trusts this name. Anyone can use it."
+            body = summary(items) + "\n" + warning
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            row.add(label("\n".join([title, *items, warning])))
+            actions = Gtk.Box(spacing=6)
+            for key, text in ANSWERS.items():
+                actions.add(button(text, self.client.answer, token, key))
+            row.add(actions)
+            self.rows.add(row)
+            row.show_all()
+            self.prompts[token] = row
+            self.notify(token, title, body)
+
+    def devices(self):
+        for row in self.rows.get_children():
+            if row not in self.prompts.values():
+                row.destroy()
+        for peer in self.client.peers.values():
+            title = peer.get("name") or peer["id"]
+            if peer.get("model"):
+                title += " · " + peer["model"]
+            row = button(title, self.client.pick, peer["id"])
+            row.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+            row.set_tooltip_text(peer["id"])
+            row.set_sensitive(peer["available"] and not self.client.picked)
+            self.rows.add(row)
+            row.show_all()
+
+    def changed(self, event):
+        name = event["event"]
+        cli = self.client
+        self.visibility.set_active_id(cli.mode)
+        self.cancel.set_visible(bool(cli.paths))
+        self.send_button.set_sensitive(not (cli.paths or cli.questions or cli.receiving))
+        self.sync_questions()
+        if name in ("peer", "peer_lost", "picked", "started", "stopping", "off", "error"):
+            self.devices()
+        if name in ("started", "stopping", "off"):
+            self.progress.hide()
+            if name == "started":
+                self.status.set_text("Starting AirDrop…")
+                if cli.paths:
+                    self.detail.set_text("Send " + summary([Path(p).name for p in cli.paths]))
+            elif name == "stopping":
+                self.status.set_text("Stopping AirDrop…")
+            else:
+                self.status.set_text("Receiving is off")
+                if self.quitting:
+                    self.quit()
+        elif name == "picked":
+            self.status.set_text("Preparing files…")
+        elif name == "searching":
+            self.status.set_text("Choose a device · Looking nearby…")
+        elif name == "search_end":
+            self.message(event.get("hint") or "Search ended. Check Everyone for 10 Minutes and try again.")
+        elif name == "listen":
+            self.progress.hide()
+            self.status.set_text("Listening in background" if event["state"] == "idle" else "Becoming visible…")
+        elif name == "visible":
+            self.status.set_text("Visible as " + event["name"])
+        elif name in ("error", "warning"):
+            if event.get("code") == "input" and cli.paths:
+                self.status.set_text("Choose a device · Looking nearby…")
+            self.message(event["message"])
+        elif name == "link":
+            self.message("Received link: " + event["url"])
+        elif name == "progress":
+            done, total = event["done"], event.get("total")
+            self.progress.show()
+            if total:
+                self.progress.set_fraction(min(done / total, 1))
+            else:
+                self.progress.pulse()
+            self.progress.set_text(f"{GLib.format_size(done)} · {GLib.format_size(int(event['rate']))}/s")
+        elif name == "transfer":
+            phase = event["phase"]
+            if phase in ("asking", "receiving", "sending"):
+                self.detail.set_text({"asking": "Waiting for acceptance…", "receiving": "Receiving…",
+                                      "sending": "Sending…"}[phase])
+                return
+            self.progress.hide()
+            if phase == "done" and event["dir"] == "in":
+                self.saved = Path(cli.folder)
+                self.folder.show()
+                self.message(f"Saved {len(event['saved'])} item(s) in {self.saved}", folder=True)
+            elif phase == "done":
+                self.message("Sent successfully")
+            else:
+                self.message(event.get("message") or phase.capitalize())
+
+
+if __name__ == "__main__":
+    GLib.set_application_name("AirDrop")
+    sys.exit(Tray().run(sys.argv))

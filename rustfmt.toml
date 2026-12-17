@@ -1,0 +1,5 @@
+# Keep the compact expressions and hand-grouped imports. CI reports drift only.
+max_width = 160
+use_small_heuristics = "Max"
+reorder_imports = false
+reorder_modules = false

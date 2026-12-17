@@ -11,6 +11,7 @@
 use crate::config::{Channel, Config, Mode};
 use crate::stop::Stop;
 use crate::util::which;
+use airdrop_link::driver::{decide, ActiveMonitor, Ask, Profile};
 use airdrop_link::msg::{ErrorCode, Mode as LinkMode, Msg};
 use serde_json::Value;
 use std::net::Ipv6Addr;
@@ -107,6 +108,17 @@ pub fn awdl_neighbors(iface: &str) -> Vec<Ipv6Addr> {
     }).collect()
 }
 
+/// Can the card run an active monitor interface (shared mode needs one)? The helper asks the
+/// kernel (`airdrop-helper caps`, no privileges); a helper without `caps` (older than this
+/// client) leaves the driver rule to answer.
+fn active_monitor(helper: &std::path::Path, iface: &str) -> ActiveMonitor {
+    let asked = (!is_script(helper)).then(|| {
+        let out = std::process::Command::new(helper).args(["caps", "--iface", iface]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        serde_json::from_slice::<ActiveMonitor>(&out.stdout).ok()
+    });
+    asked.flatten().unwrap_or_else(|| Profile::read(std::path::Path::new("/"), iface).active_monitor(None))
+}
+
 /// The station's channel, from `iw dev IFACE info` (no privileges).
 pub fn station_channel(iface: &str) -> Option<u32> {
     let out = std::process::Command::new("iw").args(["dev", iface, "info"]).stderr(Stdio::null()).output().ok()?;
@@ -190,19 +202,24 @@ impl Link {
             (Some(c), _) | (None, Channel::Fixed(c)) => c,
             (None, Channel::Auto) => airdrop_link::channel::HOME,
         };
-        let mode = match cfg.mode {
-            _ if opts.channel.is_some() => "borrow",
-            Mode::Borrow => "borrow",
-            Mode::Shared => "shared",
-            Mode::Auto if station == Some(want) => "shared",
-            Mode::Auto => {
-                if !opts.quiet {
-                    eprintln!("Running on AirDrop channel {want}: Wi-Fi is paused for this session and reconnects afterwards \
-                               (--mode shared keeps Wi-Fi up; --channel 6 for a 2.4 GHz iPhone).");
-                }
-                "borrow"
-            }
+        // Shared mode also needs an active monitor interface (not on rtw89, nor on MT792x from
+        // Linux 7.3): auto never picks it without one, and an explicit shared is refused here,
+        // before the password prompt.
+        let ask = match cfg.mode {
+            _ if opts.channel.is_some() => Ask::Borrow,
+            Mode::Borrow => Ask::Borrow,
+            Mode::Shared => Ask::Shared,
+            Mode::Auto => Ask::Auto,
         };
+        let decision = decide(ask, station, want, || active_monitor(&helper, &cfg.wifi_iface))?;
+        let mode = if decision.mode == LinkMode::Shared { "shared" } else { "borrow" };
+        if ask == Ask::Auto && mode == "borrow" && !opts.quiet {
+            if station == Some(want) {
+                eprintln!("{}.", decision.why);
+            }
+            eprintln!("Running on AirDrop channel {want}: Wi-Fi is paused for this session and reconnects afterwards \
+                       (--mode shared keeps Wi-Fi up where the card can; --channel 6 for a 2.4 GHz iPhone).");
+        }
         let mut cmd = Command::new(pkexec()?);
         let channel = opts.channel.map_or_else(|| cfg.channel.to_string(), |c| c.to_string());
         cmd.arg(&helper).args(["up", "--iface", &cfg.wifi_iface, "--mode", mode, "--channel", &channel]);
@@ -220,7 +237,7 @@ impl Link {
         if opts.sending && mode == "borrow" && helper_api(&helper) >= 11 {
             cmd.arg("--tx-agg");
         }
-        // Experiments only (scripts/airdrop-matrix.sh); the helper validates them.
+        // Experiments only; the helper validates them.
         if let Some(extra) = crate::util::env("AIRDROP_HELPER_ARGS") {
             cmd.args(extra.split_whitespace());
         }

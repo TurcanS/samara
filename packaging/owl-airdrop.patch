@@ -1,5 +1,22 @@
+diff --git a/daemon/CMakeLists.txt b/daemon/CMakeLists.txt
+index 8607845..d814a9a 100644
+--- a/daemon/CMakeLists.txt
++++ b/daemon/CMakeLists.txt
+@@ -35,6 +35,12 @@ endif ()
+ 
+ target_include_directories(owl PRIVATE ${CMAKE_SOURCE_DIR}/src ${ev_INCLUDE} ${pcap_INCLUDE})
+ 
++# -U/-Z: privileges and the system-call allow-list after initialisation (sandbox.c, no
++# library: the filter is a BPF program of its own, for x86_64 and aarch64).
++if (NOT APPLE)
++    target_sources(owl PRIVATE sandbox.c sandbox.h)
++endif ()
++
+ target_link_libraries(owl awdl ${pcap_LIBRARY} ${ev_LIBRARY})
+ if (APPLE)
+     target_link_libraries(owl ${FOUNDATION} ${COREWLAN} ${SYSTEMCONFIGURATION})
 diff --git a/daemon/core.c b/daemon/core.c
-index 8b17ede..32bdfe2 100644
+index 8b17ede..22be1db 100644
 --- a/daemon/core.c
 +++ b/daemon/core.c
 @@ -26,6 +26,7 @@
@@ -263,9 +280,14 @@ index 8b17ede..32bdfe2 100644
  			buf_free(next);
  			state->awdl_state.stats.tx_data_multicast++;
  		} else { /* try later */
-@@ -294,12 +443,19 @@ void awdl_switch_channel(struct ev_loop *loop, ev_timer *timer, int revents) {
+@@ -292,14 +441,23 @@ void awdl_switch_channel(struct ev_loop *loop, ev_timer *timer, int revents) {
+ 	chan_new = awdl_state->channel.sequence[slot];
+ 	chan_num_new = awdl_chan_num(awdl_state->channel.sequence[slot], awdl_state->channel.enc);
  
- 	if (chan_num_new && (chan_num_new != chan_num_old)) {
+-	if (chan_num_new && (chan_num_new != chan_num_old)) {
++	/* The sequence is the sync master's, i.e. any peer's that wins the election: a channel
++	 * without a frequency (15..31) is not one the radio can be asked for. */
++	if (chan_num_new && (chan_num_new != chan_num_old) && ieee80211_channel_to_frequency(chan_num_new)) {
  		log_debug("switch channel to %d (slot %d)", chan_num_new, slot);
 -		if (!state->io.wlan_is_file) {
 -			bool is_available;
@@ -288,7 +310,7 @@ index 8b17ede..32bdfe2 100644
  	}
  
  	next_aw = awdl_sync_next_aw_us(now, &awdl_state->sync);
-@@ -315,6 +471,68 @@ static void awdl_neighbor_add(struct awdl_peer *p, void *_io_state) {
+@@ -315,6 +473,68 @@ static void awdl_neighbor_add(struct awdl_peer *p, void *_io_state) {
  static void awdl_neighbor_remove(struct awdl_peer *p, void *_io_state) {
  	struct io_state *io_state = _io_state;
  	neighbor_remove_rfc4291(io_state->host_ifindex, &p->addr);
@@ -357,7 +379,7 @@ index 8b17ede..32bdfe2 100644
  }
  
  void awdl_clean_peers(struct ev_loop *loop, ev_timer *timer, int revents) {
-@@ -331,10 +549,36 @@ void awdl_clean_peers(struct ev_loop *loop, ev_timer *timer, int revents) {
+@@ -331,10 +551,36 @@ void awdl_clean_peers(struct ev_loop *loop, ev_timer *timer, int revents) {
  
  	/* TODO for now run election immediately after clean up; might consider seperate timer for this */
  	awdl_election_run(&state->awdl_state.election, &state->awdl_state.peers);
@@ -394,7 +416,21 @@ index 8b17ede..32bdfe2 100644
  void awdl_print_stats(struct ev_loop *loop, ev_signal *handle, int revents) {
  	(void) loop;
  	(void) revents; /* should always be EV_TIMER */
-@@ -402,6 +646,10 @@ void awdl_schedule(struct ev_loop *loop, struct daemon_state *state) {
+@@ -342,9 +588,11 @@ void awdl_print_stats(struct ev_loop *loop, ev_signal *handle, int revents) {
+ 
+ 	log_info("STATISTICS");
+ 	log_info(" TX action %llu, data %llu, unicast %llu, multicast %llu",
+-	         stats->tx_action, stats->tx_data, stats->tx_data_unicast, stats->tx_data_multicast);
++	         (unsigned long long) stats->tx_action, (unsigned long long) stats->tx_data,
++	         (unsigned long long) stats->tx_data_unicast, (unsigned long long) stats->tx_data_multicast);
+ 	log_info(" RX action %llu, data %llu, unknown %llu",
+-	         stats->rx_action, stats->rx_data, stats->rx_unknown);
++	         (unsigned long long) stats->rx_action, (unsigned long long) stats->rx_data,
++	         (unsigned long long) stats->rx_unknown);
+ }
+ 
+ int awdl_init(struct daemon_state *state, const char *wlan, const char *host, struct awdl_chan chan, const char *dump) {
+@@ -402,6 +650,10 @@ void awdl_schedule(struct ev_loop *loop, struct daemon_state *state) {
  	ev_io_init(&state->ev_state.read_wlan, wlan_device_ready, state->io.wlan_fd, EV_READ);
  	ev_io_start(loop, &state->ev_state.read_wlan);
  
@@ -405,7 +441,7 @@ index 8b17ede..32bdfe2 100644
  	/* Trigger frame reception from host device */
  	state->ev_state.read_host.data = (void *) state;
  	ev_io_init(&state->ev_state.read_host, host_device_ready, state->io.host_fd, EV_READ);
-@@ -429,6 +677,11 @@ void awdl_schedule(struct ev_loop *loop, struct daemon_state *state) {
+@@ -429,6 +681,11 @@ void awdl_schedule(struct ev_loop *loop, struct daemon_state *state) {
  	ev_timer_init(&state->ev_state.tx_mcast_timer, awdl_send_multicast, 0, 0);
  	ev_timer_start(loop, &state->ev_state.tx_mcast_timer);
  
@@ -444,7 +480,7 @@ index 7580133..cdec921 100644
  void awdl_switch_channel(struct ev_loop *loop, ev_timer *handle, int revents);
  
 diff --git a/daemon/io.c b/daemon/io.c
-index 03fd7a9..b471989 100644
+index 03fd7a9..0c8511f 100644
 --- a/daemon/io.c
 +++ b/daemon/io.c
 @@ -18,12 +18,14 @@
@@ -546,7 +582,38 @@ index 03fd7a9..b471989 100644
  			if ((err = ioctl(s, SIOCSIFMTU, (caddr_t) &ifr)) < 0) {
  				log_error("tun: unable to set MTU");
  				close(fd);
-@@ -324,7 +369,8 @@ static int io_state_init_host(struct io_state *state, const char *host) {
+@@ -267,6 +312,12 @@ static int io_state_init_wlan_try_savefile(struct io_state *state) {
+ 		return err;
+ 	state->wlan_is_file = 1;
+ 	state->wlan_ifindex = 0;
++	/* No interface to take an address from: a fixed, locally administered one (it was left
++	 * uninitialised, and awdl0 refused all zeros). */
++	{
++		static const struct ether_addr replay = {{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}};
++		state->if_ether_addr = replay;
++	}
+ 
+ 	return 0;
+ }
+@@ -290,7 +341,7 @@ static int io_state_init_wlan(struct io_state *state, const char *wlan, const st
+ 	/* TODO we might instead open a new monitor interface instead */
+ 	err = link_down(state->wlan_ifindex);
+ 	if (err < 0) {
+-		log_error("Could not set link down: %", state->wlan_ifname);
++		log_error("Could not set link down: %s", state->wlan_ifname);
+ 		return err;
+ 	}
+ 	if (!state->wlan_no_monitor_mode) /* if device is already in monitor mode */
+@@ -301,7 +352,7 @@ static int io_state_init_wlan(struct io_state *state, const char *wlan, const st
+ 	}
+ 	err = link_up(state->wlan_ifindex);
+ 	if (err < 0) {
+-		log_error("Could set link up: %", state->wlan_ifname);
++		log_error("Could not set link up: %s", state->wlan_ifname);
+ 		return err;
+ 	}
+ 	state->wlan_fd = open_nonblocking_device(state->wlan_ifname, &state->wlan_handle, bssid_filter);
+@@ -324,7 +375,8 @@ static int io_state_init_host(struct io_state *state, const char *host) {
  	if (strlen(host) > 0) {
  		strcpy(state->host_ifname, host);
  		/* Host interface needs to have same ether_addr, to make active (!) monitor mode work */
@@ -556,7 +623,7 @@ index 03fd7a9..b471989 100644
  		if ((err = state->host_fd) < 0) {
  			log_error("Could not open device: %s", state->host_ifname);
  			return err;
-@@ -363,6 +409,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
+@@ -363,6 +415,17 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
  	if (!state || !state->wlan_handle)
  		return -EINVAL;
  	err = pcap_inject(state->wlan_handle, buf, len);
@@ -574,7 +641,7 @@ index 03fd7a9..b471989 100644
  	if (err < 0) {
  		log_error("unable to inject packet (%s)", pcap_geterr(state->wlan_handle));
  		return err;
-@@ -370,6 +427,31 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
+@@ -370,6 +433,31 @@ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
  	return 0;
  }
  
@@ -636,9 +703,27 @@ index 1deb21a..0a8b47e 100644
  
  int host_recv(const struct io_state *state, uint8_t *buf, int *len);
 diff --git a/daemon/netutils.c b/daemon/netutils.c
-index 5ce37d3..f182a64 100644
+index 5ce37d3..0864126 100644
 --- a/daemon/netutils.c
 +++ b/daemon/netutils.c
+@@ -118,7 +118,7 @@ void netutils_cleanup() {
+ int neighbor_add(int ifindex, const struct ether_addr *eth, const struct in6_addr *in6) {
+ 	int err;
+ 	struct rtnl_neigh *neigh;
+-	struct nl_addr *nl_ipaddr, *nl_llcaddr;
++	struct nl_addr *nl_ipaddr = NULL, *nl_llcaddr = NULL; /* freed at out: even when not built */
+ 
+ 	neigh = rtnl_neigh_alloc();
+ 	if (!neigh) {
+@@ -166,7 +166,7 @@ out:
+ int neighbor_remove(int ifindex, const struct in6_addr *in6) {
+ 	int err;
+ 	struct rtnl_neigh *neigh;
+-	struct nl_addr *nl_ipaddr;
++	struct nl_addr *nl_ipaddr = NULL;
+ 
+ 	neigh = rtnl_neigh_alloc();
+ 	if (!neigh) {
 @@ -199,6 +199,92 @@ out:
  	return err;
  }
@@ -732,7 +817,30 @@ index 5ce37d3..f182a64 100644
  int set_monitor_mode(int ifindex) {
  	int err = 0;
  	struct nl_msg *m = NULL;
-@@ -590,6 +676,17 @@ int neighbor_remove(int ifindex, const struct in6_addr *in6) {
+@@ -328,8 +414,8 @@ static int parse_freq_support(struct nl_msg *msg, void *arg)
+ 
+ int is_channel_available(int ifindex, const int channel, bool *is_available) {
+ 	int err;
+-	struct nl_msg *m;
+-	struct nl_cb *cb;
++	struct nl_msg *m = NULL;
++	struct nl_cb *cb = NULL;
+ 	int freq;
+ 	static struct channel_args args = {
+ 		.is_available = false,
+@@ -390,7 +476,10 @@ out:
+ 
+ int set_channel(int ifindex, int channel) {
+ 	int err;
+-	struct nl_msg *m;
++	/* NULL: an invalid channel goes to out before m is allocated. The channel comes from the
++	 * sync master's sequence, i.e. from any peer that wins the election: channel 20 (no
++	 * frequency) made OWL free an uninitialised pointer (tests/owl/test_netutils.c). */
++	struct nl_msg *m = NULL;
+ 	int freq;
+ 
+ 	freq = ieee80211_channel_to_frequency(channel);
+@@ -590,6 +679,17 @@ int neighbor_remove(int ifindex, const struct in6_addr *in6) {
  	return 0;
  }
  
@@ -770,7 +878,7 @@ index b800c87..32520af 100644
  
  int neighbor_remove_rfc4291(int ifindex, const struct ether_addr *);
 diff --git a/daemon/owl.c b/daemon/owl.c
-index 6136d39..e41f295 100644
+index 6136d39..49e2f3a 100644
 --- a/daemon/owl.c
 +++ b/daemon/owl.c
 @@ -20,6 +20,8 @@
@@ -782,7 +890,17 @@ index 6136d39..e41f295 100644
  #include <signal.h>
  #include <syslog.h>
  #include <errno.h>
-@@ -91,15 +93,31 @@ int main(int argc, char *argv[]) {
+@@ -27,6 +29,9 @@
+ 
+ #include "log.h"
+ #include "core.h"
++#ifndef __APPLE__
++#include "sandbox.h"
++#endif
+ 
+ #define DEFAULT_AWDL_DEVICE "awdl0"
+ #define FAILED_DUMP "failed.pcap"
+@@ -91,15 +96,33 @@ int main(int argc, char *argv[]) {
  	int log_level = LOG_INFO;
  	int filter_rssi = 1;
  	int no_monitor_mode = 0;
@@ -805,17 +923,38 @@ index 6136d39..e41f295 100644
  	char host[IFNAMSIZ] = DEFAULT_AWDL_DEVICE;
 +	char sta_iface[IFNAMSIZ] = "";
 +	int sta_no_ba = 0;
++	int drop_privileges = 0;
++	int seccomp_mode = 0; /* SANDBOX_SECCOMP_OFF */
  
  	struct ev_loop *loop;
  
  	struct daemon_state state;
  
 -	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fN")) != -1) {
-+	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fNFIP:M:SC:HVE:Rr:Ap:G:g:BW:")) != -1) {
++	while ((c = getopt(argc, argv, "Dc:dvi:h:a:t:fNFIP:M:SC:HVE:Rr:Ap:G:g:BW:UZ:")) != -1) {
  		switch (c) {
  			case 'D':
  				daemon = 1;
-@@ -126,6 +144,151 @@ int main(int argc, char *argv[]) {
+@@ -118,14 +141,189 @@ int main(int argc, char *argv[]) {
+ 					log_level++; /* increase log level with every occurence of option */
+ 				break;
+ 			case 'i':
+-				strcpy(wlan, optarg);
++				/* names longer than the buffers overflowed them (strcpy) */
++				if (strlen(optarg) >= sizeof(wlan)) {
++					fprintf(stderr, "-i: name too long\n");
++					return EXIT_FAILURE;
++				}
++				snprintf(wlan, sizeof(wlan), "%s", optarg);
+ 				break;
+ 			case 'h':
+-				strcpy(host, optarg);
++				if (strlen(optarg) >= sizeof(host)) {
++					fprintf(stderr, "-h: interface names have at most %d characters\n", IFNAMSIZ - 1);
++					return EXIT_FAILURE;
++				}
++				snprintf(host, sizeof(host), "%s", optarg);
+ 				break;
  			case 'N':
  				no_monitor_mode = 1;
  				break;
@@ -964,10 +1103,50 @@ index 6136d39..e41f295 100644
 +				snprintf(sta_iface, sizeof(sta_iface), "%s", optarg);
 +				sta_no_ba = 1;
 +				break;
++#ifndef __APPLE__
++			case 'U':
++				/* After initialisation: no root, CAP_NET_ADMIN only, no new privileges, not
++				 * dumpable (the helper starts OWL as `airdrop-owl` with the two capabilities
++				 * initialisation needs). */
++				drop_privileges = 1;
++				break;
++			case 'Z':
++				/* System-call allow-list once running: kill (a call outside it ends OWL),
++				 * log (allowed and logged, for checking a new setup) or off. */
++				seccomp_mode = sandbox_parse_seccomp(optarg);
++				if (seccomp_mode < 0) {
++					fprintf(stderr, "-Z wants kill|log|off (system-call allow-list)\n");
++					return EXIT_FAILURE;
++				}
++				if (seccomp_mode != SANDBOX_SECCOMP_OFF && !sandbox_seccomp_available()) {
++					fprintf(stderr, "-Z: no system-call allow-list for this architecture (x86_64 and aarch64 only)\n");
++					return EXIT_FAILURE;
++				}
++				break;
++#endif
  			case '?':
  				if (optopt == 'i')
  					fprintf(stderr, "Option -%c needs to specify a wireless interface.\n", optopt);
-@@ -170,6 +333,9 @@ int main(int argc, char *argv[]) {
+@@ -135,7 +333,18 @@ int main(int argc, char *argv[]) {
+ 		}
+ 	}
+ 
++#ifndef __APPLE__
++	/* -d opens failed.pcap for each frame it could not parse: a file OWL may not open once the
++	 * allow-list is loaded. */
++	if (dump && seccomp_mode == SANDBOX_SECCOMP_KILL) {
++		fprintf(stderr, "-d cannot be combined with -Z kill (use -Z log or -Z off)\n");
++		return EXIT_FAILURE;
++	}
++#endif
++
+ 	log_set_level(log_level);
++	/* A file-size limit on the log (the helper sets one) stops the writes, not OWL. */
++	signal(SIGXFSZ, SIG_IGN);
+ 
+ 	printf("              .oOXWMMMMWXOx:\n"
+ 	       "         .oOOOx:'''''''''''':OOOx:\n"
+@@ -170,6 +379,9 @@ int main(int argc, char *argv[]) {
  		case 6:
  			chan = CHAN_OPCLASS_6;
  			break;
@@ -977,7 +1156,7 @@ index 6136d39..e41f295 100644
  		case 44:
  			chan = CHAN_OPCLASS_44;
  			break;
-@@ -177,7 +343,7 @@ int main(int argc, char *argv[]) {
+@@ -177,7 +389,7 @@ int main(int argc, char *argv[]) {
  			chan = CHAN_OPCLASS_149;
  			break;
  		default:
@@ -986,7 +1165,7 @@ index 6136d39..e41f295 100644
  			return EXIT_FAILURE;
  	}
  
-@@ -193,6 +359,68 @@ int main(int argc, char *argv[]) {
+@@ -193,6 +405,68 @@ int main(int argc, char *argv[]) {
  		return EXIT_FAILURE;
  	}
  	state.awdl_state.filter_rssi = filter_rssi;
@@ -1055,6 +1234,448 @@ index 6136d39..e41f295 100644
  
  	if (state.io.wlan_ifindex)
  		log_info("WLAN device: %s (addr %s)", state.io.wlan_ifname, ether_ntoa(&state.io.if_ether_addr));
+@@ -203,6 +477,26 @@ int main(int argc, char *argv[]) {
+ 
+ 	awdl_schedule(loop, &state);
+ 
++#ifndef __APPLE__
++	/* Everything privileged is done: the descriptors are open and the loop is set up. What
++	 * follows parses frames from any device in range. A step that fails ends OWL rather than
++	 * run it with more than was asked for. */
++	if (drop_privileges) {
++		int err = sandbox_drop_privileges();
++		if (err < 0) {
++			log_error("privileges: could not drop them (%s)", strerror(-err));
++			return EXIT_FAILURE;
++		}
++	}
++	if (seccomp_mode != SANDBOX_SECCOMP_OFF) {
++		int err = sandbox_seccomp(seccomp_mode);
++		if (err < 0) {
++			log_error("seccomp: could not load the allow-list (%s)", strerror(-err));
++			return EXIT_FAILURE;
++		}
++	}
++#endif
++
+ 	ev_run(loop, 0);
+ 
+ 	awdl_free(&state);
+diff --git a/daemon/sandbox.c b/daemon/sandbox.c
+new file mode 100644
+index 0000000..6d16b88
+--- /dev/null
++++ b/daemon/sandbox.c
+@@ -0,0 +1,356 @@
++/*
++ * OWL: an open Apple Wireless Direct Link (AWDL) implementation
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ */
++
++/* OWL parses frames from any device in radio range. Once initialised it needs little: the
++ * descriptors it already holds, CAP_NET_ADMIN for netlink requests (neighbour entries, stations,
++ * channel switches), and a short list of system calls. This file takes the rest away.
++ *
++ * The allow-list is a classic BPF program written out here (no libseccomp): the architecture
++ * is checked first, then the call number, then for four calls one argument. */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE /* setresuid, getresuid */
++#endif
++
++#include "sandbox.h"
++
++#include <errno.h>
++#include <grp.h>
++#include <pwd.h>
++#include <stddef.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <linux/audit.h>
++#include <linux/capability.h>
++#include <linux/filter.h>
++#include <linux/seccomp.h>
++#include <linux/sockios.h>
++
++#include "log.h"
++
++#ifndef PR_CAP_AMBIENT
++#define PR_CAP_AMBIENT 47
++#define PR_CAP_AMBIENT_IS_SET 1
++#define PR_CAP_AMBIENT_CLEAR_ALL 4
++#endif
++#ifndef SECCOMP_GET_ACTION_AVAIL
++#define SECCOMP_GET_ACTION_AVAIL 2
++#endif
++#ifndef SECCOMP_RET_KILL_PROCESS
++#define SECCOMP_RET_KILL_PROCESS 0x80000000U
++#endif
++#ifndef SECCOMP_RET_LOG
++#define SECCOMP_RET_LOG 0x7ffc0000U
++#endif
++
++#if defined(__x86_64__)
++#define SANDBOX_ARCH AUDIT_ARCH_X86_64
++#elif defined(__aarch64__)
++#define SANDBOX_ARCH AUDIT_ARCH_AARCH64
++#endif
++
++/* Where OWL goes when started as root with -U: its own account (packaging/airdrop-owl.sysusers),
++ * else the shared `nobody` (installs without it), else this id. */
++#define SANDBOX_USER "airdrop-owl"
++#define SANDBOX_SHARED_USER "nobody"
++#define SANDBOX_FALLBACK_ID 65534
++
++int sandbox_parse_seccomp(const char *arg) {
++	if (!strcmp(arg, "kill"))
++		return SANDBOX_SECCOMP_KILL;
++	if (!strcmp(arg, "log"))
++		return SANDBOX_SECCOMP_LOG;
++	if (!strcmp(arg, "off"))
++		return SANDBOX_SECCOMP_OFF;
++	return -1;
++}
++
++int sandbox_seccomp_available(void) {
++#ifdef SANDBOX_ARCH
++	return 1;
++#else
++	return 0;
++#endif
++}
++
++/* ---- privileges ---- */
++
++static int caps_get(struct __user_cap_data_struct data[2]) {
++	struct __user_cap_header_struct hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
++	memset(data, 0, 2 * sizeof(*data));
++	return syscall(SYS_capget, &hdr, data) < 0 ? -errno : 0;
++}
++
++static int caps_set(struct __user_cap_data_struct data[2]) {
++	struct __user_cap_header_struct hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
++	return syscall(SYS_capset, &hdr, data) < 0 ? -errno : 0;
++}
++
++/* An account that is not root, or NULL. */
++static struct passwd *unprivileged(const char *name) {
++	struct passwd *pw = getpwnam(name);
++	return pw && pw->pw_uid && pw->pw_gid ? pw : NULL;
++}
++
++/* Started as root (by hand: the helper starts OWL as `airdrop-owl` already): become
++ * `airdrop-owl` (or `nobody`), keeping the capabilities across the change so CAP_NET_ADMIN can
++ * stay. The user database is read here, before the allow-list, which would refuse the files
++ * and sockets NSS opens. */
++static int leave_root(void) {
++	uid_t uid = SANDBOX_FALLBACK_ID;
++	gid_t gid = SANDBOX_FALLBACK_ID;
++	struct passwd *pw = unprivileged(SANDBOX_USER);
++
++	if (!pw) {
++		pw = unprivileged(SANDBOX_SHARED_USER);
++		log_warn("privileges: no user " SANDBOX_USER ", becoming the shared " SANDBOX_SHARED_USER);
++	}
++	if (pw) {
++		uid = pw->pw_uid;
++		gid = pw->pw_gid;
++	}
++	if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) < 0)
++		return -errno;
++	if (setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0)
++		return -errno;
++	prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
++	return 0;
++}
++
++int sandbox_drop_privileges(void) {
++	struct __user_cap_data_struct caps[2];
++	const unsigned keep = 1u << CAP_NET_ADMIN; /* CAP_NET_ADMIN < 32: word 0 */
++	uid_t ruid, euid, suid;
++	gid_t rgid, egid, sgid;
++	int err;
++
++	/* Bounding set: the helper reduced it before exec; started as root by hand we hold
++	 * CAP_SETPCAP and empty it here. Without CAP_SETPCAP the calls fail (EPERM), harmlessly:
++	 * with no new privileges and no execve the bounding set can give nothing back. */
++	for (int cap = 0; prctl(PR_CAPBSET_READ, cap, 0, 0, 0) >= 0; cap++)
++		if (cap != CAP_NET_ADMIN)
++			prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
++
++	if ((geteuid() == 0 || getuid() == 0) && (err = leave_root()) < 0)
++		return err;
++
++	/* Ambient capabilities came from the helper (they are how OWL got CAP_NET_ADMIN and
++	 * CAP_NET_RAW as `airdrop-owl`); nothing OWL runs needs them. Pre-4.3 kernels: EINVAL. */
++	prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
++
++	if ((err = caps_get(caps)) < 0)
++		return err;
++	caps[0].permitted &= keep;
++	caps[0].effective = caps[0].permitted;
++	caps[0].inheritable = 0;
++	caps[1].permitted = caps[1].effective = caps[1].inheritable = 0;
++	if ((err = caps_set(caps)) < 0)
++		return err;
++	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
++		return -errno;
++	/* No core dumps (frames, peers' names) and no ptrace or /proc access by the same user. */
++	if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
++		return -errno;
++
++	/* Check, rather than trust, the result. */
++	if ((err = caps_get(caps)) < 0)
++		return err;
++	if ((caps[0].permitted & ~keep) || caps[1].permitted || caps[0].inheritable || caps[1].inheritable)
++		return -EPERM;
++	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_NET_ADMIN, 0, 0) == 1 ||
++	    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_NET_RAW, 0, 0) == 1)
++		return -EPERM;
++	if (getresuid(&ruid, &euid, &suid) < 0 || getresgid(&rgid, &egid, &sgid) < 0)
++		return -errno;
++	if (!ruid || !euid || !suid || !rgid || !egid || !sgid)
++		return -EPERM;
++	log_info("privileges: dropped after init (uid %d, gid %d, %d supplementary groups; capabilities kept: %s)",
++	         (int) euid, (int) egid, getgroups(0, NULL), caps[0].permitted & keep ? "CAP_NET_ADMIN" : "none");
++	return 0;
++}
++
++/* ---- system-call allow-list ---- */
++
++#ifdef SANDBOX_ARCH
++
++/* What the running daemon calls. Recorded with tests/owl/trace.sh (sctrace, a ptrace counter)
++ * on OWL replaying frames from a capture into a real awdl0 in a user and network namespace of
++ * its own (peers added and timed out, neighbour entries, data both ways, SIGUSR1), and on
++ * libpcap's live capture and injection path on a packet socket. Recorded: read, write, poll,
++ * epoll_wait, epoll_ctl, sendto, sendmsg, recvmsg, getsockopt, rt_sigreturn, exit_group. The
++ * rest are the same jobs by another route the recording could not reach, each named below
++ * (docs/OWL-SECURITY.md has the table). Initialisation happens before the filter: nothing
++ * needs socket(), open*(), bind(), setsockopt() or execve() afterwards. A call this
++ * architecture lacks (poll, epoll_wait and time on arm64) is left out by #ifdef. */
++static const int allowed[] = {
++	/* awdl0 (tap), libev's wake-up eventfd, the log; writev: glibc's fatal-error message */
++	__NR_read, __NR_write, __NR_writev, __NR_close,
++	/* the monitor socket (libpcap: inject, SO_ERROR on a poll error, recvfrom without the
++	 * ring) and the two netlink sockets (neighbours, stations, channel switches) */
++	__NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_getsockopt,
++	/* the event loop: libev on epoll; libpcap polls its socket when the send buffer is full */
++#ifdef __NR_epoll_wait
++	__NR_epoll_wait,
++#endif
++	__NR_epoll_pwait, __NR_epoll_ctl,
++#ifdef __NR_poll
++	__NR_poll,
++#endif
++	__NR_ppoll, __NR_restart_syscall,
++	/* time: the vDSO, except on clock sources it cannot read (some virtual machines) */
++	__NR_clock_gettime, __NR_gettimeofday,
++#ifdef __NR_time
++	__NR_time,
++#endif
++	/* memory: glibc malloc growing and trimming its heap; mmap and mprotect are below */
++	__NR_brk, __NR_munmap, __NR_mremap, __NR_madvise, __NR_futex,
++	/* signals: SIGUSR1 (statistics) through libev's handler; abort() on a failed assertion */
++	__NR_rt_sigreturn, __NR_rt_sigprocmask, __NR_rt_sigaction, __NR_getpid, __NR_gettid,
++	__NR_exit, __NR_exit_group,
++};
++
++/* ioctl requests: the interface lookups libpcap makes on its own socket when the monitor
++ * interface goes away. Nothing that sets anything. */
++static const unsigned ioctls[] = {
++	SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFNAME,
++};
++
++#define ARG_LO(n) (offsetof(struct seccomp_data, args) + (n) * sizeof(__u64))
++
++struct prog {
++	struct sock_filter *insn;
++	int len, max;
++};
++
++static void emit(struct prog *p, struct sock_filter f) {
++	if (p->len < p->max)
++		p->insn[p->len] = f;
++	p->len++;
++}
++
++#define STMT(code, k) emit(p, (struct sock_filter) BPF_STMT(code, k))
++#define JUMP(code, k, jt, jf) emit(p, (struct sock_filter) BPF_JUMP(code, k, jt, jf))
++
++int sandbox_seccomp_program(enum sandbox_seccomp_mode mode, struct sock_filter *out, int max) {
++	struct prog prog = {out, 0, max}, *p = &prog;
++	const unsigned n_ioctls = sizeof(ioctls) / sizeof(ioctls[0]);
++	__u32 deny;
++
++	if (mode == SANDBOX_SECCOMP_KILL)
++		deny = SECCOMP_RET_KILL_PROCESS;
++	else if (mode == SANDBOX_SECCOMP_LOG)
++		deny = SECCOMP_RET_LOG;
++	else
++		return -EINVAL;
++
++	/* Another ABI (i386 through int 0x80, x32) is never OWL's: the numbers below would mean
++	 * other calls there. */
++	STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
++	JUMP(BPF_JMP | BPF_JEQ | BPF_K, SANDBOX_ARCH, 1, 0);
++	STMT(BPF_RET | BPF_K, deny);
++	STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
++#ifdef __x86_64__
++	JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000 /* __X32_SYSCALL_BIT */, 0, 1);
++	STMT(BPF_RET | BPF_K, deny);
++#endif
++
++	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++		JUMP(BPF_JMP | BPF_JEQ | BPF_K, (__u32) allowed[i], 0, 1);
++		STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
++	}
++
++	/* mmap and mprotect: readable or writable memory, never executable (no injected code made
++	 * runnable). PROT_* is an int: the low half of the argument is all the kernel reads. */
++	JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 4);
++	STMT(BPF_LD | BPF_W | BPF_ABS, ARG_LO(2));
++	JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 1, 0);
++	STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
++	STMT(BPF_RET | BPF_K, deny);
++	JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mprotect, 0, 4);
++	STMT(BPF_LD | BPF_W | BPF_ABS, ARG_LO(2));
++	JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 1, 0);
++	STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
++	STMT(BPF_RET | BPF_K, deny);
++
++	/* ioctl: the requests above only (the kernel reads the request as an unsigned int). */
++	JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, (__u8) (2 * n_ioctls + 2));
++	STMT(BPF_LD | BPF_W | BPF_ABS, ARG_LO(1));
++	for (unsigned i = 0; i < n_ioctls; i++) {
++		JUMP(BPF_JMP | BPF_JEQ | BPF_K, ioctls[i], 0, 1);
++		STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
++	}
++	STMT(BPF_RET | BPF_K, deny);
++
++	/* tgkill: abort() and raise() signal OWL itself; no other process. */
++	JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill, 0, 4);
++	STMT(BPF_LD | BPF_W | BPF_ABS, ARG_LO(0));
++	JUMP(BPF_JMP | BPF_JEQ | BPF_K, (__u32) getpid(), 0, 1);
++	STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
++	STMT(BPF_RET | BPF_K, deny);
++
++	STMT(BPF_RET | BPF_K, deny);
++	return p->len <= max ? p->len : -ENOSPC;
++}
++
++int sandbox_seccomp_allowed_count(void) {
++	return (int) (sizeof(allowed) / sizeof(allowed[0])) + 4; /* mmap, mprotect, ioctl, tgkill */
++}
++
++static int action_available(__u32 action) {
++	return syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) == 0;
++}
++
++int sandbox_seccomp(enum sandbox_seccomp_mode mode) {
++	struct sock_filter insn[256];
++	struct sock_fprog fprog;
++	int len;
++
++	if (mode == SANDBOX_SECCOMP_OFF)
++		return 0;
++	/* Both actions came with Linux 4.14; an older kernel would take the program and treat them
++	 * as something else. */
++	if (!action_available(mode == SANDBOX_SECCOMP_KILL ? SECCOMP_RET_KILL_PROCESS : SECCOMP_RET_LOG))
++		return -EOPNOTSUPP;
++	if ((len = sandbox_seccomp_program(mode, insn, (int) (sizeof(insn) / sizeof(insn[0])))) < 0)
++		return len;
++	/* Without CAP_SYS_ADMIN the kernel takes a filter only from a process that can gain no
++	 * privileges; -U set it already, set it here for -Z alone. */
++	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
++		return -errno;
++	fprog.len = (unsigned short) len;
++	fprog.filter = insn;
++	if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fprog) < 0)
++		return -errno;
++	log_info("seccomp: allow-list loaded (%d calls, %d instructions), %s", sandbox_seccomp_allowed_count(), len,
++	         mode == SANDBOX_SECCOMP_KILL ? "a call outside it ends OWL and is logged"
++	                                      : "log only: calls outside it are allowed and logged");
++	return 0;
++}
++
++#else /* !SANDBOX_ARCH */
++
++int sandbox_seccomp_program(enum sandbox_seccomp_mode mode, struct sock_filter *out, int max) {
++	(void) mode;
++	(void) out;
++	(void) max;
++	return -ENOSYS;
++}
++
++int sandbox_seccomp_allowed_count(void) {
++	return 0;
++}
++
++int sandbox_seccomp(enum sandbox_seccomp_mode mode) {
++	return mode == SANDBOX_SECCOMP_OFF ? 0 : -ENOSYS;
++}
++
++#endif /* SANDBOX_ARCH */
+diff --git a/daemon/sandbox.h b/daemon/sandbox.h
+new file mode 100644
+index 0000000..ded1205
+--- /dev/null
++++ b/daemon/sandbox.h
+@@ -0,0 +1,47 @@
++/*
++ * OWL: an open Apple Wireless Direct Link (AWDL) implementation
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef OWL_SANDBOX_H
++#define OWL_SANDBOX_H
++
++/* What OWL may do once it is running (docs/OWL-SECURITY.md in the airdrop tree). Everything
++ * here happens after initialisation: the monitor interface and awdl0 are open, netlink is
++ * connected, the event loop is set up. From then on OWL reads and writes those descriptors,
++ * and needs CAP_NET_ADMIN only for neighbour entries, stations (-G/-g) and channel switches. */
++
++enum sandbox_seccomp_mode {
++	SANDBOX_SECCOMP_OFF = 0,
++	SANDBOX_SECCOMP_LOG,  /* allow everything, the kernel logs what the allow-list would refuse */
++	SANDBOX_SECCOMP_KILL, /* a call outside the allow-list ends OWL (SIGSYS), and is logged */
++};
++
++/* "kill", "log" or "off"; -1 for anything else. */
++int sandbox_parse_seccomp(const char *arg);
++
++/* Whether this build has the allow-list (x86_64 and aarch64). */
++int sandbox_seccomp_available(void);
++
++/* -U: no root (started as root, OWL becomes `airdrop-owl`), CAP_NET_ADMIN only (permitted and
++ * effective; inheritable, ambient and, where we may, the bounding set emptied), no new
++ * privileges, not dumpable. Returns 0 or a negative errno. */
++int sandbox_drop_privileges(void);
++
++/* -Z: load the system-call allow-list for the running daemon (sets no-new-privileges itself).
++ * Returns 0 or a negative errno. */
++int sandbox_seccomp(enum sandbox_seccomp_mode mode);
++
++/* The filter itself, for the tests: writes at most `max` instructions to `out` and returns
++ * how many it wrote, or a negative errno. */
++struct sock_filter;
++int sandbox_seccomp_program(enum sandbox_seccomp_mode mode, struct sock_filter *out, int max);
++
++/* How many system calls the allow-list names on this architecture (argument checks count once). */
++int sandbox_seccomp_allowed_count(void);
++
++#endif /* OWL_SANDBOX_H */
 diff --git a/src/channel.c b/src/channel.c
 index e2c57ad..c641018 100644
 --- a/src/channel.c
@@ -1137,7 +1758,7 @@ index 10e60a8..fa72069 100644
 +
  #endif /* AWDL_CHANNEL_H_ */
 diff --git a/src/election.c b/src/election.c
-index fda2e9d..ac1d972 100644
+index fda2e9d..7c34677 100644
 --- a/src/election.c
 +++ b/src/election.c
 @@ -24,6 +24,8 @@
@@ -1158,6 +1779,26 @@ index fda2e9d..ac1d972 100644
  }
  
  static void awdl_election_reset_self(struct awdl_election_state *state) {
+@@ -79,7 +81,9 @@ void awdl_election_run(struct awdl_election_state *state, const struct awdl_peer
+ 		struct awdl_election_state *peer_state = &peer->election;
+ 		if (!peer->is_valid)
+ 			continue; /* reject: not a valid peer */
+-		if (peer_state->height + 1 > AWDL_ELECTION_TREE_MAX_HEIGHT) {
++		/* Not height + 1 > max: a peer's v2 TLV sets height to any 32-bit value, and
++		 * 0xffffffff + 1 wrapped to 0, past this check, to become our sync master. */
++		if (peer_state->height >= AWDL_ELECTION_TREE_MAX_HEIGHT) {
+ 			log_debug("Ignore peer %s because sync tree would get too large (%u, max %u)",
+ 			          ether_ntoa(&peer_state->self_addr), peer_state->height + 1, AWDL_ELECTION_TREE_MAX_HEIGHT);
+ 			continue; /* reject: tree would get too large if accepted as sync master */
+@@ -102,6 +106,8 @@ void awdl_election_run(struct awdl_election_state *state, const struct awdl_peer
+ 		/* accept: otherwise */
+ 		master_state = peer_state;
+ 	}
++	/* Upstream never freed it: 16 bytes lost per run, and elections run every second. */
++	awdl_peers_it_free(it);
+ 
+ 	if (state != master_state) { /* adopt new master */
+ 		state->master_addr = master_state->master_addr;
 diff --git a/src/election.h b/src/election.h
 index 31a8b71..bbc4d83 100644
 --- a/src/election.h
@@ -1172,6 +1813,81 @@ index 31a8b71..bbc4d83 100644
  #define AWDL_ELECTION_COUNTER_INIT 0
  
  struct awdl_peer_state;
+diff --git a/src/hashmap.c b/src/hashmap.c
+index d0753a0..b7d8100 100644
+--- a/src/hashmap.c
++++ b/src/hashmap.c
+@@ -6,11 +6,17 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
++#ifdef __linux__
++#include <sys/random.h>
++#endif
+ 
+ #include "siphash24.h"
+ 
+ #define INITIAL_SIZE (256)
+ #define MAX_CHAIN_LENGTH (8)
++/* The peer table holds at most AWDL_PEERS_MAX (256) entries, which fit 512 slots: growing far
++ * beyond that means the keys collide on purpose. Refuse the entry instead. */
++#define MAX_TABLE_SIZE (65536)
+ 
+ /* We need to keep keys and values */
+ typedef struct _hashmap_element{
+@@ -29,6 +35,15 @@ typedef struct _hashmap_map{
+ 	unsigned char seed[siphash24_KEYBYTES];
+ } hashmap_map;
+ 
++static int random_key(unsigned char *key, size_t len) {
++#ifdef __linux__
++	return getrandom(key, len, 0) == (ssize_t) len ? 0 : -1;
++#else
++	arc4random_buf(key, len);
++	return 0;
++#endif
++}
++
+ /*
+  * Return an empty hashmap, or NULL on failure.
+  */
+@@ -43,8 +58,12 @@ map_t hashmap_new(int key_size) {
+ 	m->size = 0;
+ 	m->key_size = key_size;
+ 
+-	/* TODO init seed randomly */
+-	memset(m->seed, 0, siphash24_KEYBYTES);
++	/* A random SipHash key per map. Under the all-zero key it had, anyone could compute
++	 * addresses that share a probe chain; every full chain doubles the table, so a few
++	 * action frames from chosen addresses grew the peer table to millions of slots, all
++	 * walked once a second (tests/owl/test_hashmap.c). */
++	if (random_key(m->seed, siphash24_KEYBYTES) < 0)
++		goto err; /* never fall back to a key others can know */
+ 
+ 	return m;
+ err:
+@@ -103,6 +122,8 @@ enum map_status hashmap_rehash(map_t in){
+ 
+ 	/* Setup the new elements */
+ 	hashmap_map *m = (hashmap_map *) in;
++	if (m->table_size >= MAX_TABLE_SIZE)
++		return MAP_OMEM;
+ 	hashmap_element* temp = (hashmap_element *)
+ 		calloc(2 * m->table_size, sizeof(hashmap_element));
+ 	if(!temp) return MAP_OMEM;
+diff --git a/src/log.h b/src/log.h
+index 58158ef..5758342 100644
+--- a/src/log.h
++++ b/src/log.h
+@@ -45,6 +45,7 @@ void log_set_level(int level);
+ 
+ void log_set_quiet(int enable);
+ 
+-int log_log(int level, const char *file, int line, const char *fmt, ...);
++/* Checked like printf: a log line formats values taken from received frames. */
++int log_log(int level, const char *file, int line, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+ 
+ #endif
 diff --git a/src/peers.c b/src/peers.c
 index a56d0c4..99396eb 100644
 --- a/src/peers.c
@@ -1222,10 +1938,10 @@ index a56d0c4..99396eb 100644
  	/* update */
  	peer->last_update = now;
 diff --git a/src/peers.h b/src/peers.h
-index eaa9945..28f2f45 100644
+index eaa9945..edb9502 100644
 --- a/src/peers.h
 +++ b/src/peers.h
-@@ -33,13 +33,22 @@ enum peers_status {
+@@ -33,22 +33,49 @@ enum peers_status {
  	PEERS_OK = 0, /* New peer added */
  	PEERS_MISSING = -1, /* Peer does not exist */
  	PEERS_INTERNAL = -2, /* Internal error */
@@ -1247,8 +1963,11 @@ index eaa9945..28f2f45 100644
 +	uint8_t has_sequence; /* a channel sequence TLV has been received */
  	uint64_t sync_offset;
  	char name[HOST_NAME_LENGTH_MAX + 1]; /* space for trailing zero */
- 	char country_code[2 + 1];
-@@ -49,6 +58,24 @@ struct awdl_peer {
+-	char country_code[2 + 1];
++	char country_code[3 + 1]; /* 3 bytes in data-path state, and the end of the string */
+ 	struct ether_addr infra_addr;
+ 	uint8_t version;
+ 	uint8_t devclass;
  	uint8_t supports_v2 : 1;
  	uint8_t sent_mif : 1;
  	uint8_t is_valid : 1;
@@ -1274,10 +1993,34 @@ index eaa9945..28f2f45 100644
  
  typedef void (*awdl_peer_cb)(struct awdl_peer *, void *arg);
 diff --git a/src/rx.c b/src/rx.c
-index 9c0d68e..cc9d335 100644
+index 9c0d68e..73fd774 100644
 --- a/src/rx.c
 +++ b/src/rx.c
-@@ -102,6 +102,8 @@ int awdl_handle_chanseq_tlv(struct awdl_peer *src, const struct buf *val,
+@@ -48,7 +48,8 @@ int awdl_handle_sync_params_tlv(struct awdl_peer *src, const struct buf *val, st
+ 	sync_err_tu = awdl_sync_error_tu(now, time_to_next_aw_master, aw_counter_master, &state->sync);
+ 	if (sync_err_tu > AWDL_SYNC_THRESHOLD || sync_err_tu < -AWDL_SYNC_THRESHOLD) {
+ 		state->sync.meas_err++;
+-		log_trace("Sync error %d TU (%.02f %%)", sync_err_tu, state->sync.meas_err * 100.0 / state->sync.meas_total);
++		log_trace("Sync error %lld TU (%.02f %%)", (long long) sync_err_tu,
++		          state->sync.meas_err * 100.0 / state->sync.meas_total);
+ 	}
+ 	awdl_sync_update_last(now, time_to_next_aw_master, aw_counter_master, &state->sync);
+ 
+@@ -64,9 +65,13 @@ int awdl_handle_chanseq_tlv(struct awdl_peer *src, const struct buf *val,
+ 	uint8_t duplicate_count;
+ 	uint8_t step_count;
+ 	uint16_t fill_channel;
++	/* Zeroed: with the 1-byte encoding only the first byte of each entry is read, and the
++	 * second went into the peer's sequence (and into ours when we follow it) as stack contents. */
+ 	struct awdl_chan list[AWDL_CHANSEQ_LENGTH];
+ 	int size;
+ 
++	memset(list, 0, sizeof(list));
++
+ 	/* read and sanity check, we do not support any other configuration */
+ 	READ_U8(val, 0, &count);
+ 	if (count + 1 != AWDL_CHANSEQ_LENGTH)
+@@ -102,6 +107,8 @@ int awdl_handle_chanseq_tlv(struct awdl_peer *src, const struct buf *val,
  		          awdl_chan_num(list[14], encoding), awdl_chan_num(list[15], encoding));
  		memcpy(src->sequence, list, sizeof(list));
  	}
@@ -1286,7 +2029,7 @@ index 9c0d68e..cc9d335 100644
  	return RX_OK;
  
  wire_error:
-@@ -152,6 +154,12 @@ int awdl_handle_arpa_tlv(struct awdl_peer *src, const struct buf *val,
+@@ -152,6 +159,12 @@ int awdl_handle_arpa_tlv(struct awdl_peer *src, const struct buf *val,
                           struct awdl_state *state __attribute__((unused))) {
  	// READ_U8(val, 0, &flags); /* semantics unclear, ignore */
  	READ_INT_STRING(val, 1, src->name, HOST_NAME_LENGTH_MAX);
@@ -1299,7 +2042,17 @@ index 9c0d68e..cc9d335 100644
  	return RX_OK;
  wire_error:
  	return RX_TOO_SHORT;
-@@ -205,9 +213,46 @@ wire_error:
+@@ -165,7 +178,9 @@ int awdl_handle_data_path_state_tlv(struct awdl_peer *src, const struct buf *val
+ 	offset += 2;
+ 
+ 	if (flags & AWDL_DATA_PATH_FLAG_COUNTRY_CODE) {
++		/* 3 bytes on the wire ("MD" and a space or zero): the array holds a fourth, the end. */
+ 		READ_BYTES_COPY(val, offset, (uint8_t *) src->country_code, 3);
++		src->country_code[3] = 0;
+ 		offset += 3;
+ 	}
+ 	if (flags & AWDL_DATA_PATH_FLAG_SOCIAL_CHANNEL_MAP) {
+@@ -205,9 +220,46 @@ wire_error:
  	return RX_TOO_SHORT;
  }
  
@@ -1346,7 +2099,7 @@ index 9c0d68e..cc9d335 100644
  		case AWDL_SYNCHRONIZATON_PARAMETERS_TLV:
  			return awdl_handle_sync_params_tlv(src, val, state, tsft);
  		case AWDL_CHAN_SEQ_TLV:
-@@ -280,6 +325,14 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
+@@ -280,6 +332,14 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
  
  	/* Update peer table */
  	status = awdl_peer_add(state->peers.peers, src, tsft, state->peer_cb, state->peer_cb_data);
@@ -1361,7 +2114,7 @@ index 9c0d68e..cc9d335 100644
  	if (status < 0) {
  		log_warn("awdl_action: could not add peer: %s (%d)", ether_ntoa(src), status);
  		return RX_IGNORE;
-@@ -306,8 +359,21 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
+@@ -306,8 +366,21 @@ int awdl_rx_action(const struct buf *frame, signed char rssi, uint64_t tsft,
  	}
  
  	if (buf_len(frame) > 0) {
@@ -1385,12 +2138,19 @@ index 9c0d68e..cc9d335 100644
  	}
  
  	if (subtype == AWDL_ACTION_MIF)
-@@ -374,15 +440,24 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+@@ -374,15 +447,32 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
  	read_be16(frame, 6, &ether_type);
  	buf_strip(frame, sizeof(struct awdl_data));
  
 -	**out = buf_new_owned(ETHER_MAX_LEN);
--
++	/* AWDL carries IPv6 only (iOS sends nothing else, and OWL sends nothing else back). Any
++	 * other ethertype would hand the kernel's IPv4, ARP, VLAN, ... code a frame from any device
++	 * in range, on an interface nothing configured for them. */
++	if (ether_type != ETH_P_IPV6) {
++		log_trace("awdl_data: dropping ethertype %#06x from %s", ether_type, ether_ntoa(src));
++		return RX_IGNORE;
++	}
+ 
 -	/* TODO use checked write methods */
 -	offset += write_ether_addr(**out, offset, dst);
 -	offset += write_ether_addr(**out, offset, src);
@@ -1417,7 +2177,7 @@ index 9c0d68e..cc9d335 100644
  	(*out)++;
  
  	return RX_OK;
-@@ -390,12 +465,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
+@@ -390,12 +480,16 @@ int awdl_rx_data(const struct buf *frame, struct buf ***out, const struct ether_
  
  int awdl_rx_data_amsdu(const struct buf *frame, struct buf ***out, const struct ether_addr *src __attribute__((unused)),
                         const struct ether_addr *dst __attribute__((unused)), struct awdl_state *state) {
@@ -1435,7 +2195,7 @@ index 9c0d68e..cc9d335 100644
  		READ_ETHER_ADDR(frame, 0, &dst_a);
  		READ_ETHER_ADDR(frame, 6, &src_a);
  		READ_BE16(frame, 12, &len_a);
-@@ -417,7 +496,8 @@ wire_error:
+@@ -417,7 +511,8 @@ wire_error:
  	return RX_TOO_SHORT;
  }
  
@@ -1445,19 +2205,36 @@ index 9c0d68e..cc9d335 100644
  	struct ieee80211_radiotap_iterator iter;
  	int err;
  
-@@ -440,6 +520,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
+@@ -430,8 +525,11 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
+ 		if (iter.is_radiotap_ns) {
+ 			switch (iter.this_arg_index) {
+ 				case IEEE80211_RADIOTAP_TSFT: /* https://www.radiotap.org/fields/TSFT.html */
+-					if (tsft)
+-						*tsft = le64toh(*(uint64_t *) iter.this_arg);
++					if (tsft) {
++						uint64_t v; /* fields are aligned to the header's start, not in memory */
++						memcpy(&v, iter.this_arg, sizeof(v));
++						*tsft = le64toh(v);
++					}
+ 					break;
+ 				case IEEE80211_RADIOTAP_FLAGS:
+ 					if (flags)
+@@ -440,6 +538,14 @@ static int radiotap_parse(const struct buf *frame, signed char *rssi, uint8_t *f
  				case IEEE80211_RADIOTAP_DBM_ANTSIGNAL: /* https://www.radiotap.org/fields/Antenna%20signal.html */
  					if (rssi)
  						*rssi = *(signed char *) iter.this_arg;
 +					break;
 +				case IEEE80211_RADIOTAP_TX_FLAGS: /* only on the TX-status copy of a frame we sent */
-+					if (tx_flags)
-+						*tx_flags = le16toh(*(uint16_t *) iter.this_arg);
++					if (tx_flags) {
++						uint16_t v;
++						memcpy(&v, iter.this_arg, sizeof(v));
++						*tx_flags = le16toh(v);
++					}
 +					break;
  				default:
  					/* ignore */
  					break;
-@@ -469,10 +554,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -469,10 +575,12 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	uint16_t fc, qosc; /* frame and QoS control */
  	signed char rssi;
  	uint64_t tsft;
@@ -1472,7 +2249,7 @@ index 9c0d68e..cc9d335 100644
  		return RX_UNEXPECTED_FORMAT;
  	BUF_STRIP(frame, le16toh(((const struct ieee80211_radiotap_header *) buf_data(frame))->it_len));
  
-@@ -486,17 +573,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
+@@ -486,17 +594,86 @@ int awdl_rx(const struct buf *frame, struct buf ***data_frame, struct awdl_state
  	to = &ieee80211->addr1;
  	fc = le16toh(ieee80211->frame_control);
  
@@ -1929,10 +2706,24 @@ index 3b33dd8..b82fae9 100644
 +
  #endif /* AWDL_STATE_H_ */
 diff --git a/src/tx.c b/src/tx.c
-index b98db03..372c332 100644
+index b98db03..32bcdba 100644
 --- a/src/tx.c
 +++ b/src/tx.c
-@@ -229,43 +229,85 @@ int awdl_init_ht_capabilities_tlv(uint8_t *buf, const struct awdl_state *state _
+@@ -37,6 +37,13 @@
+ #define AWDL_SOCIAL_CHANNEL_44_BIT  0x0002
+ #define AWDL_SOCIAL_CHANNEL_149_BIT 0x0004
+ 
++/* Store a 16-bit value at any offset of a frame being built (a cast pointer would be a
++ * misaligned write: TLVs start at odd offsets). */
++static uint8_t *put16(uint8_t *p, uint16_t v) {
++	memcpy(p, &v, sizeof(v));
++	return p + sizeof(v);
++}
++
+ int awdl_init_data(uint8_t *buf, struct awdl_state *state) {
+ 	struct awdl_data *header = (struct awdl_data *) buf;
+ 
+@@ -229,43 +236,85 @@ int awdl_init_ht_capabilities_tlv(uint8_t *buf, const struct awdl_state *state _
  	tlv->type = AWDL_ENHANCED_DATA_RATE_CAPABILITIES_TLV;
  	tlv->length = htole16(sizeof(struct awdl_ht_capabilities_tlv) - sizeof(struct tl));
  
@@ -2026,15 +2817,15 @@ index b98db03..372c332 100644
 +	else /* 149 */
 +		social = AWDL_SOCIAL_CHANNEL_149_BIT;
 +
-+	*(uint16_t *) p = htole16(flags); p += 2;
++	p = put16(p, htole16(flags));
 +	*p++ = 'X'; *p++ = '0'; *p++ = 0;
-+	*(uint16_t *) p = htole16(social); p += 2;
++	p = put16(p, htole16(social));
 +	if (flags & 0x0001) {
 +		memset(p, 0, 6); p += 6;
-+		*(uint16_t *) p = htole16(state->dps_infra_channel); p += 2;
++		p = put16(p, htole16(state->dps_infra_channel));
  	}
 +	memcpy(p, &state->self_address, 6); p += 6;
-+	*(uint16_t *) p = htole16(0x0000); p += 2;
++	p = put16(p, htole16(0x0000));
  
 -	tlv->ext_flags = htole16(0x0000);
 -
@@ -2046,7 +2837,16 @@ index b98db03..372c332 100644
  }
  
  int awdl_init_arpa_tlv(uint8_t *buf, const struct awdl_state *state) {
-@@ -294,7 +336,7 @@ int awdl_init_version_tlv(uint8_t *buf, const struct awdl_state *state) {
+@@ -278,7 +327,7 @@ int awdl_init_arpa_tlv(uint8_t *buf, const struct awdl_state *state) {
+ 	tlv->flags = 3;
+ 	tlv->name_length = (uint8_t) len;
+ 	memcpy(tlv->name, state->name, len);
+-	*(uint16_t *) (tlv->name + len) = htobe16(AWDL_DNS_SHORT_LOCAL);
++	put16((uint8_t *) tlv->name + len, htobe16(AWDL_DNS_SHORT_LOCAL));
+ 
+ 	return sizeof(struct tl) + le16toh(tlv->length);
+ }
+@@ -294,7 +343,7 @@ int awdl_init_version_tlv(uint8_t *buf, const struct awdl_state *state) {
  	return sizeof(struct awdl_version_tlv);
  }
  
@@ -2055,7 +2855,7 @@ index b98db03..372c332 100644
  	/*
  	 * TX radiotap headers and mac80211
  	 * https://www.kernel.org/doc/Documentation/networking/mac80211-injection.txt
-@@ -306,11 +348,17 @@ int ieee80211_init_radiotap_header(uint8_t *buf) {
+@@ -306,11 +355,17 @@ int ieee80211_init_radiotap_header(uint8_t *buf) {
  	hdr->it_version = 0;
  	hdr->it_pad = 0;
  
@@ -2078,7 +2878,13 @@ index b98db03..372c332 100644
  
  	hdr->it_len = htole16((uint16_t) (ptr - buf));
  	hdr->it_present = htole32(present);
-@@ -360,11 +408,71 @@ int ieee80211_add_fcs(const uint8_t *start, uint8_t *end) {
+@@ -356,15 +411,76 @@ int llc_init_awdl_hdr(uint8_t *buf) {
+ 
+ int ieee80211_add_fcs(const uint8_t *start, uint8_t *end) {
+ 	uint32_t crc = crc32(start, end - start);
+-	*(uint32_t *) end = htole32(crc);
++	crc = htole32(crc);
++	memcpy(end, &crc, sizeof(crc));
  	return sizeof(uint32_t);
  }
  
@@ -2151,7 +2957,7 @@ index b98db03..372c332 100644
  	ptr += ieee80211_init_awdl_action_hdr(ptr, &state->self_address, &state->dst, ieee80211_state);
  	ptr += awdl_init_action(ptr, type);
  	ptr += awdl_init_sync_params_tlv(ptr, state);
-@@ -374,6 +482,8 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
+@@ -374,6 +490,8 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
  	ptr += awdl_init_service_params_tlv(ptr, state);
  	if (type == AWDL_ACTION_MIF)
  		ptr += awdl_init_ht_capabilities_tlv(ptr, state);
@@ -2160,7 +2966,7 @@ index b98db03..372c332 100644
  	if (type == AWDL_ACTION_MIF)
  		ptr += awdl_init_arpa_tlv(ptr, state);
  	ptr += awdl_init_data_path_state_tlv(ptr, state);
-@@ -386,11 +496,32 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
+@@ -386,11 +504,32 @@ int awdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state, struct i
  
  int awdl_init_full_data_frame(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,
                                const uint8_t *payload, unsigned int plen,
@@ -2235,3 +3041,163 @@ index 57586bd..5b33ba2 100644
  
  int ieee80211_init_awdl_hdr(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,
                              struct ieee80211_state *, uint16_t type);
+diff --git a/src/wire.c b/src/wire.c
+index 3f991e4..bf99ad6 100644
+--- a/src/wire.c
++++ b/src/wire.c
+@@ -29,11 +29,34 @@ struct buf {
+ 	int owned;
+ };
+ 
++/* Frame fields sit at any offset: read and write them bytewise (a cast pointer is a misaligned
++ * access, undefined in C and a fault on strict-alignment CPUs). */
++static inline uint16_t load16(const uint8_t *p) {
++	uint16_t v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static inline uint32_t load32(const uint8_t *p) {
++	uint32_t v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static inline void store16(uint8_t *p, uint16_t v) {
++	memcpy(p, &v, sizeof(v));
++}
++
++static inline void store32(uint8_t *p, uint32_t v) {
++	memcpy(p, &v, sizeof(v));
++}
++
+ struct buf *buf_new_owned(int len) {
+ 	if (len < 0)
+ 		return NULL;
+ 	struct buf *buf = (struct buf *) malloc(sizeof(struct buf));
+-	buf->data = (uint8_t *) malloc(len);
++	if (!buf || !(buf->data = (uint8_t *) malloc(len ? len : 1)))
++		abort(); /* out of memory: stop rather than write through NULL */
+ 	buf->orig = buf->data;
+ 	buf->len = len;
+ 	buf->owned = 1;
+@@ -44,6 +67,8 @@ const struct buf *buf_new_const(const uint8_t *data, int len) {
+ 	if (len < 0)
+ 		return NULL;
+ 	struct buf *buf = (struct buf *) malloc(sizeof(struct buf));
++	if (!buf)
++		abort();
+ 	buf->data = (uint8_t *) data;
+ 	buf->orig = data;
+ 	buf->len = len;
+@@ -90,35 +115,35 @@ int write_u8(struct buf *buf, int offset, uint8_t value) {
+ int write_le16(struct buf *buf, int offset, uint16_t value) {
+ 	if (offset < 0 || offset + 2 > buf->len)
+ 		return OUT_OF_BOUNDS;
+-	*(uint16_t *) (buf->data + offset) = htole16(value);
++	store16(buf->data + offset, htole16(value));
+ 	return 2;
+ }
+ 
+ int write_be16(struct buf *buf, int offset, uint16_t value) {
+ 	if (offset < 0 || offset + 2 > buf->len)
+ 		return OUT_OF_BOUNDS;
+-	*(uint16_t *) (buf->data + offset) = htobe16(value);
++	store16(buf->data + offset, htobe16(value));
+ 	return 2;
+ }
+ 
+ int write_le32(struct buf *buf, int offset, uint32_t value) {
+ 	if (offset < 0 || offset + 4 > buf->len)
+ 		return OUT_OF_BOUNDS;
+-	*(uint32_t *) (buf->data + offset) = htole32(value);
++	store32(buf->data + offset, htole32(value));
+ 	return 4;
+ }
+ 
+ int write_be32(struct buf *buf, int offset, uint32_t value) {
+ 	if (offset < 0 || offset + 4 > buf->len)
+ 		return OUT_OF_BOUNDS;
+-	*(uint32_t *) (buf->data + offset) = htobe32(value);
++	store32(buf->data + offset, htobe32(value));
+ 	return 4;
+ }
+ 
+ int write_ether_addr(struct buf *buf, int offset, const struct ether_addr *addr) {
+ 	if (offset < 0 || offset + ETHER_ADDR_LEN > buf->len)
+ 		return OUT_OF_BOUNDS;
+-	*(struct ether_addr *) (buf->data + offset) = *addr;
++	memcpy(buf->data + offset, addr, ETHER_ADDR_LEN);
+ 	return ETHER_ADDR_LEN;
+ }
+ 
+@@ -141,7 +166,7 @@ int read_le16(const struct buf *buf, int offset, uint16_t *value) {
+ 	if (offset < 0 || offset + 2 > buf->len)
+ 		return OUT_OF_BOUNDS;
+ 	if (value)
+-		*value = le16toh(*(uint16_t *) (buf->data + offset));
++		*value = le16toh(load16(buf->data + offset));
+ 	return 2;
+ }
+ 
+@@ -149,7 +174,7 @@ int read_be16(const struct buf *buf, int offset, uint16_t *value) {
+ 	if (offset < 0 || offset + 2 > buf->len)
+ 		return OUT_OF_BOUNDS;
+ 	if (value)
+-		*value = be16toh(*(uint16_t *) (buf->data + offset));
++		*value = be16toh(load16(buf->data + offset));
+ 	return 2;
+ }
+ 
+@@ -157,7 +182,7 @@ int read_le32(const struct buf *buf, int offset, uint32_t *value) {
+ 	if (offset < 0 || offset + 4 > buf->len)
+ 		return OUT_OF_BOUNDS;
+ 	if (value)
+-		*value = le32toh(*(uint32_t *) (buf->data + offset));
++		*value = le32toh(load32(buf->data + offset));
+ 	return 4;
+ }
+ 
+@@ -165,7 +190,7 @@ int read_be32(const struct buf *buf, int offset, uint32_t *value) {
+ 	if (offset < 0 || offset + 4 > buf->len)
+ 		return OUT_OF_BOUNDS;
+ 	if (value)
+-		*value = be32toh(*(uint32_t *) (buf->data + offset));
++		*value = be32toh(load32(buf->data + offset));
+ 	return 4;
+ }
+ 
+@@ -173,7 +198,7 @@ int read_ether_addr(const struct buf *buf, int offset, struct ether_addr *addr)
+ 	if (offset < 0 || offset + ETHER_ADDR_LEN > buf->len)
+ 		return OUT_OF_BOUNDS;
+ 	if (addr)
+-		*addr = *(struct ether_addr *) (buf->data + offset);
++		memcpy(addr, buf->data + offset, ETHER_ADDR_LEN);
+ 	return ETHER_ADDR_LEN;
+ }
+ 
+diff --git a/tests/test_awdl_peers.cpp b/tests/test_awdl_peers.cpp
+index a4f1948..e42e252 100644
+--- a/tests/test_awdl_peers.cpp
++++ b/tests/test_awdl_peers.cpp
+@@ -131,8 +131,11 @@ TEST(awdl_peers, print) {
+ 	awdl_peer_add(p, &TEST_ADDR1, 0, NULL, NULL);
+ 	int len = awdl_peers_print(p, buf, sizeof(buf));
+ 	EXPECT_EQ(len, strlen(buf));
+-	EXPECT_STREQ(buf, "<UNNAMED>: 0:0:0:0:0:0 (met 60, ctr 0)\n"
+-	                  "<UNNAMED>: 1:1:1:1:1:1 (met 60, ctr 0)\n");
++	/* The table's hash key is random (a fixed one let anyone collide addresses): either order. */
++	EXPECT_TRUE(!strcmp(buf, "<UNNAMED>: 0:0:0:0:0:0 (met 60, ctr 0)\n"
++	                         "<UNNAMED>: 1:1:1:1:1:1 (met 60, ctr 0)\n") ||
++	            !strcmp(buf, "<UNNAMED>: 1:1:1:1:1:1 (met 60, ctr 0)\n"
++	                         "<UNNAMED>: 0:0:0:0:0:0 (met 60, ctr 0)\n")) << buf;
+ }
+ 
+ TEST(awdl_peers, print_overflow) {
+@@ -143,5 +146,5 @@ TEST(awdl_peers, print_overflow) {
+ 	int len = awdl_peers_print(p, buf, sizeof(buf));
+ 	EXPECT_GT(len, strlen(buf)); // would have written more
+ 	EXPECT_EQ(strlen(buf), sizeof(buf) - 1); // buffer is full
+-    EXPECT_STREQ(buf, "<UNNAMED>: 0:0:0:0:0:0 (met 6");
++    EXPECT_TRUE(!strcmp(buf, "<UNNAMED>: 0:0:0:0:0:0 (met 6") || !strcmp(buf, "<UNNAMED>: 1:1:1:1:1:1 (met 6")) << buf;
+ }

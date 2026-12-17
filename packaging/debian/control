@@ -1,0 +1,17 @@
+Source: airdrop-linux
+Section: net
+Priority: optional
+Maintainer: AirDrop packaging team <packaging@example.invalid>
+Build-Depends: debhelper-compat (= 13), cargo, rustc (>= 1.89), pkg-config, python3-pytest, libssl-dev, cmake, libpcap-dev, libev-dev, libnl-3-dev, libnl-genl-3-dev, libnl-route-3-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: airdrop-linux
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}, pkexec, polkitd, bluez, network-manager, iproute2, iw, kmod, systemd, python3, python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
+Recommends: notification-daemon, polkit-1-auth-agent
+Suggests: python3-nautilus, systemd-resolved
+Description: AirDrop CLI and desktop client for Linux
+ Exchange files with nearby Apple devices through AWDL. Includes a
+ privileged radio helper, patched OWL, a desktop picker and a disabled
+ standalone user service.

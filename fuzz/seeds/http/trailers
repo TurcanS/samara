@@ -1,0 +1,8 @@
+POST /Ask HTTP/1.1
+Transfer-Encoding: chunked
+
+3;ext=1
+abc
+0
+X-T: 1
+

@@ -9,7 +9,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 owl="$root/vendor/owl"
 commit=0ee3263f944ea721c355f826aa90d636d012a512
 
-if [[ ! -d "$owl/.git" ]]; then
+if [[ ! -e "$owl/.git" ]]; then  # a directory, or a file in a git worktree
   git clone https://github.com/seemoo-lab/owl.git "$owl"
 fi
 git -C "$owl" fetch --depth 1 origin "$commit" 2>/dev/null || true

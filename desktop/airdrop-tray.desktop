@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AirDrop tray
+Comment=Start the AirDrop menu with receiving off
+Icon=folder-remote
+TryExec=airdrop-tray
+Exec=airdrop-tray --background
+Terminal=false

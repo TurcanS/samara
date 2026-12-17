@@ -16,6 +16,9 @@ airdrop doctor                        # check hardware, OWL, polkit, Bluetooth, 
 airdrop recover                       # undo a crashed session, give Wi-Fi back
 ```
 
+Prefer a desktop? The Arch package also installs a tray app with a device picker, plus *Send with AirDrop* in
+Dolphin and Nautilus. See [`docs/DESKTOP.md`](docs/DESKTOP.md).
+
 | Card | iPhone → Linux | Linux → iPhone |
 |---|---|---|
 | Realtek RTL8852BE (`rtw89`), our driver build | **25.2 MB/s** (417 MB in 16.5 s) | **40.5 MB/s** (417 MB in 10.3 s) |
@@ -38,16 +41,20 @@ Tested on **two laptops and one phone**, Arch Linux with NetworkManager and Blue
 | Card | Driver | Kernel | Status |
 |---|---|---|---|
 | MediaTek MT7921 (`14c3:7961`) | `mt7921e` + [our patch](driver/README.md) | 7.2.5 | works, fast both ways ([wiki](docs/wiki/MediaTek-MT7921.md)) |
-| Realtek RTL8852BE (`10ec:b852`) | `rtw89_8852be` + [our patch](driver/README.md) | 7.3.5 | works, fastest so far ([wiki](docs/wiki/Realtek-RTL8852BE.md)) |
+| MediaTek MT7921 | `mt7921e` + our patch | 7.3+ | **unverified**: Linux 7.3 removed active monitor from MT792x, so shared mode is gone and borrow mode is untested ([DKMS guide](docs/DKMS.md#mt7921-on-linux-73)) |
+| Realtek RTL8852BE (`10ec:b852`) | `rtw89_8852be` + [our patch](driver/README.md) | 7.3.5, 7.3.7 | works, fastest so far ([wiki](docs/wiki/Realtek-RTL8852BE.md)) |
 | Realtek RTL8852BE | stock `rtw89_8852be` | 7.3.5 | works: receive 20.5 MB/s, send 5.5 MB/s |
 | MediaTek MT7921 | stock `mt7921e` | | does not work on 5 GHz: frames to one device go out at 1 Mbit/s CCK, which 5 GHz does not have |
 
 A few other iPhones nearby have sent and received along the way. Other cards, other distributions and Macs are
 untested; `airdrop doctor` names your driver, and reports are welcome, see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+What other chipsets would need, and why, is in [`docs/HARDWARE.md`](docs/HARDWARE.md).
 
 Known open issue: the iPhone lists us reliably only when `airdrop receive` is already running before its share
 sheet opens (finding 10). **Start `receive` first, then open the share sheet.** `airdrop listen` reacts about
-2.5 s after the sheet opens, which is at the edge.
+2.5 s after the sheet opens, which is at the edge. A 12-trial A/B test of two mDNS reply layouts showed no
+difference: once the iPhone starts browsing, it connects within about 1.5 s either way, so the remaining delay
+is on the iPhone's side before it starts looking.
 
 ## How it works
 
@@ -55,7 +62,7 @@ sheet opens (finding 10). **Start `receive` first, then open the share sheet.** 
 |---|---|
 | Wi-Fi link | [OWL](https://github.com/seemoo-lab/owl) (with [our patch](packaging/owl-airdrop.patch)) implements Apple's AWDL and creates `awdl0` |
 | Wake-up | BLE AirDrop advertisement (BlueZ over D-Bus) so iPhones switch AWDL on when you send |
-| Discovery | mDNS `_airdrop._tcp` on `awdl0` (IPv6 link-local) |
+| Discovery | mDNS `_airdrop._tcp` on `awdl0` (IPv6 link-local): compressed DNS-SD answers with NSEC, unicast replies to QU questions, known-answer suppression |
 | Transfer | HTTPS `/Discover` → `/Ask` → `/Upload`; payload is a cpio archive in Apple's `dvzip` container (iOS 26+), gzip'd cpio also accepted |
 
 Root is needed only for the radio and BLE. `airdrop` runs as your user and starts a small helper with
@@ -64,11 +71,22 @@ helper's stdin closes and it undoes everything. Teardown is fail-safe (every ste
 the terminal is gone), and what was changed is recorded in `/run/airdrop-helper.state`, so `airdrop recover` can
 undo it even if the helper itself died. The contract is in [`docs/HELPER.md`](docs/HELPER.md).
 
+OWL parses every AWDL frame from any device in radio range, so it runs confined
+([`docs/OWL-SECURITY.md`](docs/OWL-SECURITY.md)):
+- it runs as its own system user, `airdrop-owl`, which every package creates;
+- once it has opened its sockets it keeps only `CAP_NET_ADMIN`;
+- a seccomp allow-list of 34 system calls ends it on any other call.
+
+On the air with an RTL8852BE, receive and send ran with zero seccomp violations. A 524 MB send measured 36.1 MB/s
+with the filter off and 34.2 MB/s with it on, one run each: no measurable cost.
+
 ### Wi-Fi modes (`--mode`, config `mode`)
 
 AirDrop runs on channel 149 (5 GHz), which is rarely the channel your router uses.
 
-- `auto` (default): `shared` when your Wi-Fi already is on the AirDrop channel, else `borrow`.
+- `auto` (default): `shared` when your Wi-Fi already is on the AirDrop channel and the card has an active
+  monitor (the kernel is asked; MT792x lost it in Linux 7.3), else `borrow`. Asking for `shared` on a card known
+  to lack one is refused up front.
 - `borrow`: **Wi-Fi is paused for the session** (about 1.5 s to start) and reconnects to the same network when
   AirDrop stops. A hidden access point of our own holds the radio on channel 149 at 80 MHz, and OWL speaks AWDL
   through a pair of monitor interfaces beside it. This is the mode that is fast and that is tested.
@@ -85,6 +103,21 @@ There is no mode that takes Wi-Fi offline for longer than one session, and teard
 You need a Wi-Fi card with monitor mode and frame injection, Bluetooth LE, NetworkManager, polkit, and a
 regulatory domain in which channel 149 may transmit.
 
+### Arch package
+
+```sh
+cd packaging && makepkg -si
+```
+
+Builds OWL and installs:
+- `/usr/bin/airdrop`, `/usr/lib/airdrop/{owl,airdrop-helper}` and the polkit action;
+- the tray app, which starts at login with receiving off, and the Dolphin and Nautilus send actions;
+- the `airdrop-owl` system user;
+- the (disabled) user service.
+
+Debian, Fedora and NixOS recipes are in [`packaging/README.md`](packaging/README.md). They are written but not
+yet built on those distributions.
+
 ### From source
 
 ```sh
@@ -98,6 +131,13 @@ target/release/airdrop doctor         # [ERR] lines say what is still missing
 Without the polkit action installed, pkexec shows its generic admin prompt every time. `doctor` prints the
 `pkexec install` lines that put the helper and OWL where the polkit action expects them (`/usr/lib/airdrop/`).
 
+### Driver patches that survive reboots (DKMS)
+
+`packaging/dkms/` builds `airdrop-rtw89-dkms` and `airdrop-mt7921-dkms` for Linux 7.3.7–7.3.9, rebuilt by DKMS
+when the kernel is updated within that range. `airdrop-dkms check` reports what the next boot will load. Secure
+Boot, rollback and recovery from a TTY are covered in [`docs/DKMS.md`](docs/DKMS.md). The per-boot scripts below are the alternative for
+development; do not combine the two.
+
 ### MediaTek MT7921: the driver patch
 
 The stock `mt7921e` sends a frame injected to one device at 1 Mbit/s, a rate that does not exist on 5 GHz, so it
@@ -108,7 +148,7 @@ scripts/mt7921-build.sh               # once per kernel version; downloads about
 scripts/mt7921-ratefix.sh load        # once per boot; Wi-Fi blips for ~3 s. `revert` or a reboot undoes it
 ```
 
-Nothing is installed: the stock module on disk is untouched.
+Nothing is installed: the stock module on disk is untouched. Tested on Linux 7.2.5; on 7.3+ see the status table.
 
 ### Realtek RTL8852BE: the driver patch
 
@@ -122,15 +162,6 @@ scripts/rtw89-load.sh load            # once per boot; Wi-Fi blips for a few sec
 ```
 
 The five 8852BE modules are swapped together; nothing on disk changes.
-
-### Arch package
-
-```sh
-cd packaging && makepkg -si
-```
-
-Builds OWL and installs `/usr/bin/airdrop`, `/usr/lib/airdrop/{owl,airdrop-helper}`, the polkit action and the
-(disabled) user service. The driver patch stays a per-boot step from the source tree.
 
 ### If channel 149 may not transmit
 
@@ -162,9 +193,10 @@ Share → AirDrop, Wi-Fi is paused, the laptop appears in its list, the file is 
   rule in `packaging/50-airdrop-background.rules.example` is installed.
 - `airdrop listen --dry-run` only reports what it hears and never touches Wi-Fi.
 
-`packaging/airdrop-receive.service` runs `airdrop listen --ask --prompter notify` as a user service: every
-transfer is asked about through desktop-notification buttons (any notification server with action buttons; no
-answer declines). A user service cannot show a password prompt, so it needs that polkit rule.
+`packaging/airdrop-receive.service` runs `airdrop listen --ask --prompter notify` as a user service. Unknown
+senders must be confirmed through desktop-notification buttons, and an unanswered request expires. Leave the unit
+disabled when using the tray. A user service may lack an active local session or authentication agent: read
+[`docs/POLKIT.md`](docs/POLKIT.md) before considering the optional passwordless rule.
 
 ## Configuration
 
@@ -232,6 +264,14 @@ repository, and they should stay out of issue reports too.
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | AirDrop as iOS 27.2 runs it, layer by layer, every row tagged measured / static / hypothesis |
 | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) | the lab log: every run with its prediction, result and corrections |
 | [`docs/HELPER.md`](docs/HELPER.md) | the root helper's contract and flag history |
+| [`docs/OWL-SECURITY.md`](docs/OWL-SECURITY.md) | how OWL is confined: its user, capabilities, the seccomp allow-list, and how to check it on air |
+| [`docs/POLKIT.md`](docs/POLKIT.md) | authorization: what asks for a password and why |
+| [`docs/DESKTOP.md`](docs/DESKTOP.md) | the tray app and file-manager actions |
+| [`docs/DKMS.md`](docs/DKMS.md) | persistent driver packages, kernel upgrades, rollback |
+| [`docs/HARDWARE.md`](docs/HARDWARE.md) | what a Wi-Fi chipset needs for AirDrop, chipset by chipset |
+| [`docs/UPSTREAM.md`](docs/UPSTREAM.md) | what of the driver work could go to the mainline kernel, and how |
+| [`docs/TESTING.md`](docs/TESTING.md), [`docs/CI.md`](docs/CI.md) | tests, fuzzers and the CI script |
+| [`docs/TRACE-TOOLS.md`](docs/TRACE-TOOLS.md) | reading a trace session |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | background and what other projects found |
 | [`driver/README.md`](driver/README.md) | the MT7921 and rtw89 driver patches |
 | [`docs/wiki/`](docs/wiki/Home.md) | one page per tested card, and how to make another card fast |
@@ -240,6 +280,7 @@ repository, and they should stay out of issue reports too.
 
 ```sh
 cargo build --release && python -m pytest -q      # needs python-pytest
+scripts/ci.sh                                     # everything CI runs: build, clippy, tests, OWL tests, sanitizers, packaging
 ```
 
 The suite drives the real CLI like a user would, over loopback with AWDL skipped, so it needs no radio.
@@ -247,7 +288,11 @@ The suite drives the real CLI like a user would, over loopback with AWDL skipped
 to each other. It covers sending files, folders and links; decline, always and auto-accept; an unanswered
 prompt; hostile senders (path traversal, unannounced files, non-AirDrop uploads); iPhone-shaped uploads (chunked
 requests, `TransferID`, dvzip with mixed blocks, staging folders, the withheld final chunk, several photos at
-once); stalls, cut-off transfers and Ctrl-C.
+once); stalls, cut-off transfers and Ctrl-C; discovery over an isolated multicast network, from consent to the
+saved file.
+
+The parsers (cpio, container, extract, HTTP, `/Ask`) and OWL's frame parser are fuzzed; see
+[`docs/TESTING.md`](docs/TESTING.md). Fuzzing found a memory leak in OWL's election loop, now fixed in our patch.
 
 ## Limits
 

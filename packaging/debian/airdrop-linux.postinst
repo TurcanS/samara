@@ -1,0 +1,12 @@
+#!/bin/sh
+# OWL's account, from the sysusers.d file the package installs (packaging/airdrop-owl.sysusers).
+# Left in place on removal and purge, as Debian does with system users.
+set -e
+
+if [ "$1" = configure ] && [ -z "${DPKG_ROOT:-}" ] && [ -x /usr/bin/systemd-sysusers ]; then
+	systemd-sysusers airdrop-owl.conf
+fi
+
+#DEBHELPER#
+
+exit 0

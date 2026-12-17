@@ -27,7 +27,7 @@ use crate::owl::{self, Owl};
 use crate::radio::{self, ACT_IFACE, AWDL_IFACE, GO_IFACE, MON_IFACE};
 use crate::sys::{self, DEBUGFS};
 use airdrop_link::channel;
-use airdrop_link::driver::{Profile, Stations};
+use airdrop_link::driver::{self, Ask, Profile, Stations};
 use airdrop_link::msg::{self, Msg};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -555,8 +555,10 @@ impl<'a> Session<'a> {
         self.check_injection(vif, channel);
         let stations = self.stations();
         let binary = self.owl_binary.as_ref().ok_or("OWL was not read before the session started")?;
+        let user = owl::OwlUser::lookup();
         let launch = owl::Launch {
             args: self.args,
+            user: &user,
             vif,
             channel,
             borrow: self.borrow,
@@ -570,7 +572,7 @@ impl<'a> Session<'a> {
         cmd.log.iter().for_each(|l| log(l));
         cmd.notices.iter().for_each(|n| notice(n));
         cmd.warnings.iter().for_each(|w| warn(w));
-        let owl = Owl::start(&cmd.argv, self.quick())?;
+        let owl = Owl::start(&cmd, self.quick())?;
         let pid = owl.pid();
         self.owl = Some(owl);
         self.record(|s| s.owl_pid = Some(pid));
@@ -776,6 +778,13 @@ impl<'a> Session<'a> {
         let a = self.args;
         let phy = sys::phy_of(&a.iface).ok_or_else(|| format!("{} is not a wireless interface", a.iface))?;
         let wiphy = sys::phy_index(&phy).ok_or("cannot read the phy index")?;
+        // Shared mode without an active monitor leaves the iPhone's frames unacknowledged:
+        // refuse it before anything changes. `--radio plain` asks for exactly that (experiments).
+        if !self.borrow && a.radio == RadioLayout::Pair {
+            let monitor = radio::active_monitor(Some(&mut self.nl), &a.iface, &self.profile);
+            let d = driver::decide(Ask::Shared, None, 0, || monitor)?;
+            log(&d.why);
+        }
         self.timing = Timing::new();
         // OWL is read before anything changes: a missing one costs the user nothing.
         let path = owl::find()

@@ -1,0 +1,6 @@
+AirDrop for Linux is distributed under GNU GPL version 3 or later.
+OWL (seemoo-lab/owl) is distributed under GNU GPL version 3.
+See /usr/share/common-licenses/GPL-3 for the full license.
+For radiotap, see COPYING.radiotap in this directory.
+The source archive includes Cargo dependencies under their respective
+licenses in vendor/cargo. Review bundled notices before redistribution.

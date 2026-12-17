@@ -1,0 +1,5 @@
+airdrop-linux (0.2.0) unstable; urgency=medium
+
+  * Initial local build of the CLI, helper, patched OWL and desktop client.
+
+ -- AirDrop packaging team <packaging@example.invalid>  Tue, 15 Dec 2026 00:00:00 +0000

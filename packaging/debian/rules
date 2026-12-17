@@ -1,0 +1,27 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) -f packaging/Makefile build
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	$(MAKE) -f packaging/Makefile check
+endif
+
+override_dh_auto_install:
+	$(MAKE) -f packaging/Makefile install DESTDIR=$(CURDIR)/debian/airdrop-linux
+
+override_dh_auto_clean:
+	rm -rf target
+
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable
+
+override_dh_compress:
+	dh_compress -X.rules.example -X.md
+
+# Cargo verifies every vendored file, including each original Cargo.toml.orig.
+override_dh_clean:
+	dh_clean -Xvendor/cargo/

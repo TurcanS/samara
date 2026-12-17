@@ -1457,7 +1457,7 @@ the same item (the first line of each entry).
     ours (`ieee80211_accept_frame`, AP case). AWDL uses its own BSSID.
 - Built (all off unless asked for):
   - **Driver** `vendor/mt76-driver/mt7921e-ratefix-agg-<kernel>.ko` (patch
-    `patch/mt7921-family-driver-ht-agg.diff` = the HT build plus this): module parameter
+    `patch/mt7921-awdl.diff` = the HT build plus this): module parameter
     `/sys/module/mt7921e/parameters/awdl_ba` (default off). While on: Block Ack action frames sent on an AP interface
     to a station get addr3 = the AWDL BSSID, received ones with that BSSID get addr3 = addr1 (both in mt7921e only:
     `mt7921e_tx_prepare_skb`, and a wrapper around `mt7921_queue_rx_skb`); injected QoS data without a rate to a

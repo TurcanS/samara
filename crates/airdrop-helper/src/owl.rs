@@ -3,7 +3,7 @@
 //! measurement that justified it. `command_line` does no I/O: what it decides from is in
 //! `Launch`, and `airdrop-helper plan` prints its answer without touching the system.
 
-use crate::args::Up;
+use crate::args::{Seccomp, Up};
 use crate::out::log;
 use crate::radio::AWDL_IFACE;
 use crate::sys;
@@ -24,11 +24,26 @@ const PEER_TIMEOUT_MS: u32 = 10_000;
 const VHT_AMPDU_EXP_DEFAULT: u32 = 7;
 const VHT_AMPDU_EXP_OLD: u32 = 3;
 
+/// Who OWL runs as (docs/OWL-SECURITY.md): a system account of its own (group of the same
+/// name, no home, no shell; packaging/airdrop-owl.sysusers) that owns nothing, with the two
+/// capabilities its initialisation needs (the monitor socket, awdl0 and its addresses). Its own
+/// uid means no other daemon's account can signal or ptrace it.
+pub const OWL_USER: &str = "airdrop-owl";
+/// Where installs from before `airdrop-owl` existed (and builds run from the tree) fall back to.
+const OWL_USER_SHARED: &str = "nobody";
+/// The usual id of `nobody`, if the user database has neither.
+const OWL_USER_FALLBACK: u32 = 65534;
+const CAP_NET_ADMIN: u32 = 12;
+const CAP_NET_RAW: u32 = 13;
+/// OWL holds about ten descriptors once running (tests/owl/trace.sh runs it under this limit).
+const OWL_MAX_FILES: u64 = 64;
+/// Its log lives in /run (memory): `-v` writes megabytes, a flood of frames from a stranger
+/// should not write gigabytes.
+const OWL_LOG_MAX: u64 = 256 << 20;
+
 /// The first root-owned, not group/world-writable OWL: root runs it.
 pub fn find() -> Option<String> {
-    OWL_PATHS.iter().find(|p| {
-        std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o111 != 0)
-    }).map(|p| (*p).to_string())
+    OWL_PATHS.iter().find(|p| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o111 != 0)).map(|p| (*p).to_string())
 }
 
 pub struct Binary {
@@ -54,10 +69,47 @@ impl Binary {
     }
 }
 
+/// The account OWL runs as unless `--owl-root`, and what to say about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwlUser {
+    pub name: &'static str,
+    pub uid: u32,
+    pub gid: u32,
+    /// Set when it is not `airdrop-owl`.
+    pub warning: Option<String>,
+}
+
+impl OwlUser {
+    /// From the user database.
+    pub fn lookup() -> Self {
+        Self::choose(sys::user_ids)
+    }
+
+    /// `airdrop-owl`; else `nobody` as before it existed, with a warning; else 65534. Never root:
+    /// an entry with uid or gid 0 counts as missing, whatever `lookup` says.
+    pub fn choose(lookup: impl Fn(&str) -> Option<(u32, u32)>) -> Self {
+        let ids = |name| lookup(name).filter(|&(uid, gid)| uid != 0 && gid != 0);
+        if let Some((uid, gid)) = ids(OWL_USER) {
+            return Self { name: OWL_USER, uid, gid, warning: None };
+        }
+        let (uid, gid, how) = match ids(OWL_USER_SHARED) {
+            Some((uid, gid)) => (uid, gid, String::new()),
+            None => (OWL_USER_FALLBACK, OWL_USER_FALLBACK, format!(" (not in the user database either: {OWL_USER_FALLBACK})")),
+        };
+        let warning = format!(
+            "no user {OWL_USER}: OWL runs as the shared {OWL_USER_SHARED}{how}, which other daemons running as \
+             {OWL_USER_SHARED} could signal or ptrace; reinstall the package or run `systemd-sysusers` to create it"
+        );
+        Self { name: OWL_USER_SHARED, uid, gid, warning: Some(warning) }
+    }
+}
+
 /// Everything that decides OWL's command line besides the user's flags: what the session
 /// found and built.
 pub struct Launch<'a> {
     pub args: &'a Up,
+    /// Who OWL runs as unless `--owl-root` (`OwlUser::lookup`).
+    pub user: &'a OwlUser,
     /// The monitor interface OWL injects through.
     pub vif: &'a str,
     pub channel: u32,
@@ -73,10 +125,29 @@ pub struct Launch<'a> {
     pub stations: Option<(&'a str, Stations)>,
 }
 
+/// What OWL may do (docs/OWL-SECURITY.md), as `plan` shows it and `Owl::start` applies it.
+#[derive(Debug, Default, Serialize)]
+pub struct Sandbox {
+    /// `airdrop-owl` (`nobody` on installs without it), or `root` with `--owl-root`.
+    pub user: &'static str,
+    /// Its ids; `None` as root.
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// Capabilities OWL starts with (`all` as root).
+    pub caps_start: Vec<&'static str>,
+    /// Capabilities it keeps once initialised (`-U`).
+    pub caps_running: Vec<&'static str>,
+    /// The system-call allow-list (`-Z`): kill, log, off, or `unsupported` by this OWL.
+    pub seccomp: &'static str,
+    pub max_files: Option<u64>,
+    pub max_log_bytes: Option<u64>,
+}
+
 /// OWL's command line, and what the helper should say about it.
 #[derive(Debug, Default, Serialize)]
 pub struct CommandLine {
     pub argv: Vec<String>,
+    pub sandbox: Sandbox,
     pub notices: Vec<String>,
     pub warnings: Vec<String>,
     pub log: Vec<String>,
@@ -110,14 +181,11 @@ fn tx_rate(owl: &Binary, l: &Launch, out: &mut CommandLine) -> Option<String> {
     let asked = l.args.tx_rate.clone();
     let mut rate = asked.clone();
     if rate.is_none() && l.channel >= 36 {
-        rate = Some(if owl.has(airdrop_link::OWL_AUTO_RATE_MARK) {
-            if l.ht_rates { "auto-ht" } else { "auto" }
-        } else {
-            "54"
-        }.to_string());
-        out.log.push(format!("tx rate: driver {}, ladder {}", if l.driver.is_empty() { "?" } else { l.driver },
-                             rate.as_deref().unwrap_or("-")));
-        if l.borrow && let Some(n) = l.rate_notice {
+        rate = Some(if owl.has(airdrop_link::OWL_AUTO_RATE_MARK) { if l.ht_rates { "auto-ht" } else { "auto" } } else { "54" }.to_string());
+        out.log.push(format!("tx rate: driver {}, ladder {}", if l.driver.is_empty() { "?" } else { l.driver }, rate.as_deref().unwrap_or("-")));
+        if l.borrow
+            && let Some(n) = l.rate_notice
+        {
             out.notices.push(n.to_string());
         }
     }
@@ -143,8 +211,11 @@ pub fn command_line(owl: &Binary, l: &Launch) -> CommandLine {
             out.push(&["-I"]);
         }
     } else {
-        out.warnings.push("the installed OWL is older than this helper (no -I/-P): rebuild and reinstall it \
-              (scripts/build-owl.sh, then install to /usr/local/lib/airdrop/owl)".into());
+        out.warnings.push(
+            "the installed OWL is older than this helper (no -I/-P): rebuild and reinstall it \
+              (scripts/build-owl.sh, then install to /usr/local/lib/airdrop/owl)"
+                .into(),
+        );
     }
     if a.static_seq {
         out.push(&["-F"]);
@@ -228,7 +299,38 @@ pub fn command_line(owl: &Binary, l: &Launch) -> CommandLine {
     if a.verbose {
         out.push(&["-v"]);
     }
+    sandbox(owl, a, l.user, &mut out);
     out
+}
+
+/// OWL as `airdrop-owl` with CAP_NET_ADMIN and CAP_NET_RAW (`Owl::start`); once initialised it keeps
+/// CAP_NET_ADMIN only (`-U`: neighbour entries, stations, channel switches) under the
+/// system-call allow-list (`-Z`). docs/OWL-SECURITY.md has the table.
+fn sandbox(owl: &Binary, a: &Up, user: &OwlUser, out: &mut CommandLine) {
+    let start: Vec<&'static str> = if a.owl_root { vec!["all"] } else { vec!["CAP_NET_ADMIN", "CAP_NET_RAW"] };
+    let knows = owl.has(b"-Z wants kill|log|off");
+    if knows {
+        out.push(&["-U"]);
+        if a.owl_seccomp != Seccomp::Off {
+            out.push(&["-Z", a.owl_seccomp.as_str()]);
+        }
+    } else {
+        out.warnings.push("the installed OWL cannot drop its privileges once running (no -U/-Z): rebuild and reinstall it".into());
+    }
+    if let (false, Some(w)) = (a.owl_root, &user.warning) {
+        out.warnings.push(w.clone());
+    }
+    let confined = (!a.owl_root).then_some(user);
+    out.sandbox = Sandbox {
+        user: confined.map_or("root", |u| u.name),
+        uid: confined.map(|u| u.uid),
+        gid: confined.map(|u| u.gid),
+        caps_running: if knows { vec!["CAP_NET_ADMIN"] } else { start.clone() },
+        caps_start: start,
+        seccomp: if knows { a.owl_seccomp.as_str() } else { "unsupported" },
+        max_files: (!a.owl_root).then_some(OWL_MAX_FILES),
+        max_log_bytes: (!a.owl_root).then_some(OWL_LOG_MAX),
+    };
 }
 
 pub struct Owl {
@@ -309,7 +411,10 @@ impl PeerLog {
     }
 
     fn current(&self) -> PeerView {
-        let sequence = self.last.as_ref().and_then(|mac| self.peers.iter().find(|(m, _)| m == mac).and_then(|(_, s)| s.clone()))
+        let sequence = self
+            .last
+            .as_ref()
+            .and_then(|mac| self.peers.iter().find(|(m, _)| m == mac).and_then(|(_, s)| s.clone()))
             .or_else(|| self.peers.iter().rev().find_map(|(_, s)| s.clone()));
         PeerView { present: !self.peers.is_empty(), sequence }
     }
@@ -323,16 +428,37 @@ fn log_tail() -> String {
 }
 
 impl Owl {
-    /// Spawn OWL and wait for `awdl0`. `fast` waits 0.4 s instead of 1 s for it to settle.
-    pub fn start(cmd: &[String], fast: bool) -> Result<Self, String> {
-        log(&format!("start: {}", cmd.join(" ")));
+    /// Spawn OWL (as `cmd.sandbox` says) and wait for `awdl0`. `fast` waits 0.4 s instead of 1 s
+    /// for it to settle.
+    pub fn start(cmd: &CommandLine, fast: bool) -> Result<Self, String> {
+        let argv = &cmd.argv;
+        log(&format!("start: {}", argv.join(" ")));
         let logf = File::create(OWL_LOG).map_err(|e| format!("cannot write {OWL_LOG}: {e}"))?;
-        let child = sys::command(&cmd[0])
-            .args(&cmd[1..])
-            .stdout(Stdio::from(logf.try_clone().map_err(|e| e.to_string())?))
-            .stderr(Stdio::from(logf))
-            .spawn()
-            .map_err(|e| format!("cannot start OWL: {e}"))?;
+        let mut command = sys::command(&argv[0]);
+        command.args(&argv[1..]).current_dir("/").stdout(Stdio::from(logf.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(logf));
+        let user = cmd.sandbox.user;
+        let ids = cmd.sandbox.uid.zip(cmd.sandbox.gid);
+        if let Some((uid, gid)) = ids {
+            log(&format!(
+                "owl runs as {user} ({uid}:{gid}) with {}; once running: {}, system-call allow-list {}",
+                cmd.sandbox.caps_start.join(" "),
+                cmd.sandbox.caps_running.join(" "),
+                cmd.sandbox.seccomp
+            ));
+            sys::confine(
+                &mut command,
+                sys::Confinement { uid, gid, caps: (1 << CAP_NET_ADMIN) | (1 << CAP_NET_RAW), max_files: OWL_MAX_FILES, max_file_size: OWL_LOG_MAX },
+            );
+        } else {
+            log("owl runs as root (--owl-root)");
+        }
+        let child = command.spawn().map_err(|e| {
+            if ids.is_some() && e.kind() == std::io::ErrorKind::PermissionDenied {
+                format!("cannot start OWL as {user}: {e} (is it executable by others? chmod 755 {})", argv[0])
+            } else {
+                format!("cannot start OWL: {e}")
+            }
+        })?;
         let mut owl = Self { child };
         match owl.wait_for_interface(fast) {
             Ok(()) => Ok(owl),
@@ -376,6 +502,45 @@ impl Owl {
         if matches!(self.child.try_wait(), Ok(None)) {
             sys::terminate(self.child.id(), Duration::from_secs(5));
             let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db<'a>(entries: &'a [(&'a str, u32, u32)]) -> impl Fn(&str) -> Option<(u32, u32)> + 'a {
+        move |name| entries.iter().find(|e| e.0 == name).map(|e| (e.1, e.2))
+    }
+
+    #[test]
+    fn owl_runs_as_its_own_user_when_there_is_one() {
+        let u = OwlUser::choose(db(&[("nobody", 65534, 65534), ("airdrop-owl", 961, 961)]));
+        assert_eq!(u, OwlUser { name: "airdrop-owl", uid: 961, gid: 961, warning: None });
+    }
+
+    #[test]
+    fn without_its_own_user_owl_runs_as_nobody_with_a_warning() {
+        let u = OwlUser::choose(db(&[("nobody", 65534, 65533)]));
+        assert_eq!((u.name, u.uid, u.gid), ("nobody", 65534, 65533));
+        let w = u.warning.expect("a warning");
+        assert!(w.contains("no user airdrop-owl") && w.contains("systemd-sysusers"), "{w}");
+    }
+
+    #[test]
+    fn with_neither_user_owl_runs_as_65534() {
+        let u = OwlUser::choose(db(&[]));
+        assert_eq!((u.name, u.uid, u.gid), ("nobody", 65534, 65534));
+        assert!(u.warning.is_some_and(|w| w.contains("not in the user database either")));
+    }
+
+    #[test]
+    fn a_root_entry_never_counts() {
+        for entries in [&[("airdrop-owl", 0, 961)][..], &[("airdrop-owl", 961, 0)], &[("airdrop-owl", 0, 0), ("nobody", 0, 0)]] {
+            let u = OwlUser::choose(db(entries));
+            assert_eq!((u.name, u.uid, u.gid), ("nobody", 65534, 65534), "{entries:?}");
+            assert!(u.warning.is_some());
         }
     }
 }

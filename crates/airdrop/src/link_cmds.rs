@@ -342,8 +342,10 @@ pub async fn send(cfg: Config, stop: &Stop, sender: Sender, what: What, receiver
                     let text = line.trim();
                     match text.parse::<usize>() {
                         Ok(n) if (1..=listed.len()).contains(&n) => break Some(listed[n - 1].clone()),
-                        _ if !text.is_empty() => eprintln!("Type a number between 1 and {} and press Enter.", listed.len()),
-                        _ => {}
+                        _ if text.is_empty() => {}
+                        _ if listed.is_empty() => eprintln!("No device found yet: wait until one is listed, then type its number."),
+                        _ if listed.len() == 1 => eprintln!("Type 1 and press Enter."),
+                        _ => eprintln!("Type a number between 1 and {} and press Enter.", listed.len()),
                     }
                 }
                 () = &mut end => break None,
@@ -986,9 +988,14 @@ pub fn doctor(cfg: &Config) -> i32 {
         }
         Err(e) => row(Some(false), "root helper", &e),
     }
-    let policy = Path::new("/usr/share/polkit-1/actions/org.airdrop.helper.policy");
-    row(policy.exists().then_some(true), "polkit action",
-        if policy.exists() { "installed" } else { "not installed (pkexec will use the generic admin prompt)" });
+    // polkit reads actions from its own datadir: /usr/share on most distributions, the
+    // system profile on NixOS (programs.airdrop puts the package there).
+    let policy = ["/usr/share", "/run/current-system/sw/share"].into_iter()
+        .map(|d| Path::new(d).join("polkit-1/actions/org.airdrop.helper.policy"))
+        .find(|p| p.exists());
+    let shown = policy.as_ref().map(|p| format!("installed ({})", p.display()));
+    row(policy.is_some().then_some(true), "polkit action",
+        shown.as_deref().unwrap_or("not installed (pkexec will use the generic admin prompt)"));
     let owl = airdrop_link::OWL_PATHS.into_iter().find(|p| Path::new(p).exists());
     match owl {
         Some(owl) => {
@@ -1015,7 +1022,7 @@ pub fn doctor(cfg: &Config) -> i32 {
             let active = info.contains("supports active monitor");
             row(active.then_some(true), &format!("{iface} active monitor (ACKs unicast frames)"),
                 if active { "" } else { "not supported by this driver: borrow mode does not need it (its access point \
-                    acknowledges for us); shared mode may be slow or fail" });
+                    acknowledges for us); shared mode is refused (auto uses borrow)" });
             let dev = run("iw", &["dev", iface, "info"]);
             let chans = run("iw", &["phy", &phy, "channels"]);
             let country = run("iw", &["reg", "get"]).split("country ").nth(1).and_then(|r| r.split(':').next()).unwrap_or("?").to_string();

@@ -1,23 +1,29 @@
-# Background AirDrop receiver (not enabled by default).
-#
-# Runs `airdrop listen`: Wi-Fi stays connected and only Bluetooth is watched. When an
-# iPhone nearby opens Share -> AirDrop, Wi-Fi is paused for the transfer and reconnects
-# afterwards. Every transfer is asked about in a desktop notification (needs libnotify);
-# no answer is a decline.
-#
-# Requirements:
-#   - the polkit rule in 50-airdrop-background.rules.example (no password prompt possible here)
-#
-#   systemctl --user enable --now airdrop-receive.service
+# Optional standalone listener. Leave the tray's visibility off when using it.
+# Requires an active local logind session for the optional rule (docs/POLKIT.md).
 [Unit]
-Description=AirDrop receiver (visible to nearby Apple devices when they open AirDrop)
+Description=AirDrop background receiver
 PartOf=graphical-session.target
-After=graphical-session.target
+After=graphical-session-pre.target
+StartLimitIntervalSec=2min
+StartLimitBurst=4
 
 [Service]
+Type=exec
 ExecStart=/usr/bin/airdrop listen --ask --prompter notify
 Restart=on-failure
-RestartSec=10
+RestartSec=10s
+SuccessExitStatus=130
+# Signal the CLI first. It closes the helper pipe and waits for Wi-Fi restore.
+KillMode=mixed
+TimeoutStopSec=90s
+UMask=0077
+LimitCORE=0
+Environment=TOKIO_WORKER_THREADS=4
+TasksMax=128
+# pkexec needs host setuid. Avoid user namespaces (including ProtectSystem
+# in user units) and filters that imply NoNewPrivileges.
+NoNewPrivileges=no
+UnsetEnvironment=AIRDROP_HELPER AIRDROP_PKEXEC AIRDROP_HELPER_ARGS LD_PRELOAD LD_LIBRARY_PATH
 
 [Install]
 WantedBy=graphical-session.target

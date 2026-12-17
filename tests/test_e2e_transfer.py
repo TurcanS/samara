@@ -1,6 +1,7 @@
 """End-to-end QA: drive the real `airdrop` CLI as a user would, over loopback.
 
-AWDL/mDNS are skipped (--no-link / --peer); everything above the link —
+Most tests skip AWDL/mDNS (--no-link / --peer). One uses real mDNS in a private
+network namespace with a scripted helper. Everything above the link —
 TLS, Discover/Ask/Upload, gzip+cpio streaming, prompts, saving — is real.
 
 The CLI under test is target/release/airdrop (`cargo build --release` first) unless
@@ -361,6 +362,20 @@ def _dvzip(cpio: bytes) -> bytes:
             z = zlib.compress(block)
             out += struct.pack(">I", len(z)) + z
     return out
+
+
+def test_discover_closes_its_own_connection_when_requested(homes):
+    rx = Receiver(homes[0], "--accept-all")
+    try:
+        with _raw_conn(rx.port) as sock:
+            sock.settimeout(3)
+            _chunked_post(sock, "/Discover", _plist({"DeviceSupportFlags": RECEIVER_FLAGS}),
+                          [("Connection", "keep-alive, Close"), ("Transfer-Encoding", "chunked")])
+            status, body = _read_response(sock)
+            assert status == 200 and _unplist(body)["ReceiverComputerName"] == "Linux Box"
+            assert sock.recv(1) == b""  # a sender waiting for EOF can now proceed to /Ask
+    finally:
+        rx.stop()
 
 
 def test_iphone_ios26_sends_photo(homes):
@@ -1043,14 +1058,48 @@ def test_shell_cancels_a_send_mid_upload_and_receiver_keeps_nothing(homes, tmp_p
     rhome, shome = homes
     big = tmp_path / "big.mov"
     with open(big, "wb") as f:
-        f.truncate(3 * 1024 * 1024 * 1024)  # sparse: quick to make, long enough to cancel
+        f.truncate(128 << 20)
     rx, port = _json_receiver(rhome, "--accept-all")
-    tx, peer = _json_sender(shome, port)
+
+    # Put backpressure on the encrypted stream after 1 MiB. Loopback can write
+    # hundreds of MB to /tmp before even the first 200 ms progress event.
+    import select
+    proxy = socket.create_server(("::1", 0), family=socket.AF_INET6)
+    paused = threading.Event()
+    resume = threading.Event()
+
+    def relay():
+        for _ in range(3):  # Discover, cancelled upload, next pick
+            try:
+                with proxy.accept()[0] as sender, socket.create_connection(("::1", port)) as receiver:
+                    sent = 0
+                    while ready := select.select([sender, receiver], [], [], 20)[0]:
+                        source = ready[0]
+                        data = source.recv(65536)
+                        if not data:
+                            break
+                        if source is sender:
+                            receiver.sendall(data)
+                            sent += len(data)
+                            if sent >= 1 << 20 and not paused.is_set():
+                                paused.set()
+                                if not resume.wait(20):
+                                    return
+                        else:
+                            sender.sendall(data)
+            except (ConnectionResetError, BrokenPipeError):
+                continue  # aborting a TLS connection may reset TCP
+
+    threading.Thread(target=relay, daemon=True).start()
+    tx, peer = _json_sender(shome, proxy.getsockname()[1])
     try:
         tx.send(pick=peer["id"], paths=[str(big)])
-        first = tx.wait("progress")
+        first = tx.wait("transfer", phase="sending")
+        rx.wait("transfer", phase="receiving")
+        assert paused.wait(10)
         tx.send(cancel=first["id"])
         assert tx.wait("transfer", phase="cancelled")["id"] == first["id"]
+        resume.set()
         assert rx.wait("transfer", phase="failed")["message"]
         # The session stays usable: the next pick still sends.
         small = tmp_path / "note.txt"
@@ -1058,6 +1107,8 @@ def test_shell_cancels_a_send_mid_upload_and_receiver_keeps_nothing(homes, tmp_p
         tx.send(pick=peer["id"], paths=[str(small)])
         tx.wait("transfer", phase="done")
     finally:
+        resume.set()
+        proxy.close()
         tx.close()
         rx.close()
     assert [p.name for p in rx.downloads.iterdir()] == ["note.txt"]
@@ -1093,7 +1144,7 @@ HELPER = Path(os.environ["AIRDROP_HELPER_BIN"]) if os.environ.get("AIRDROP_HELPE
 _OWL_USAGE = [b"-P wants 500..60000", b"DPS: single band", b"HT caps: 40 MHz", b"VHT caps: 80 MHz", b"-E wants 0..7",
               b"real-time bit set", b"DPS: infra channel", b"auto / auto-ht", b"-r wants", b"Block Ack: accepting",
               b"-p wants 1..100", b"Block Ack probe: asking", b"stations without Block Ack", b"stations: peers we send to",
-              b"-M wants 1..1000", b"-W wants 65536..16777216"]
+              b"-M wants 1..1000", b"-W wants 65536..16777216", b"-Z wants kill|log|off"]
 
 
 def _laptop(tmp: Path, driver: str, module: str | None = None, loaded: str | None = None, on_disk: str | None = None,
@@ -1193,10 +1244,98 @@ def test_send_buffer_experiment_reaches_owl_only_when_asked(tmp_path):
     assert "-W 1048576" in plan(tmp_path, root, "--mode", "borrow", "--owl-sndbuf", "1048576")["argv"]
 
 
+def _owl_account():
+    """Who the helper should pick on this machine: airdrop-owl if the user database has it
+    (packaging/airdrop-owl.sysusers), else the shared nobody."""
+    import pwd
+
+    try:
+        e = pwd.getpwnam("airdrop-owl")
+        if e.pw_uid and e.pw_gid:
+            return "airdrop-owl", e.pw_uid, e.pw_gid
+    except KeyError:
+        pass
+    try:
+        e = pwd.getpwnam("nobody")
+        if e.pw_uid and e.pw_gid:
+            return "nobody", e.pw_uid, e.pw_gid
+    except KeyError:
+        pass
+    return "nobody", 65534, 65534
+
+
+def test_owl_runs_as_its_own_user_and_drops_to_net_admin_under_the_allow_list(tmp_path):
+    # docs/OWL-SECURITY.md: started as airdrop-owl (nobody, with a warning, where it does not
+    # exist) with two capabilities, CAP_NET_ADMIN only once running (-U), the system-call
+    # allow-list in kill mode unless asked otherwise (-Z).
+    root = _laptop(tmp_path, "mt7921e")
+    p = plan(tmp_path, root, "--mode", "borrow")
+    argv, box = p["argv"].split(), p["owl"]["sandbox"]
+    assert "-U" in argv and "-Z kill" in p["argv"]
+    user, uid, gid = _owl_account()
+    assert (box["user"], box["uid"], box["gid"]) == (user, uid, gid)
+    assert any("no user airdrop-owl" in w for w in p["owl"]["warnings"]) == (user == "nobody")
+    assert box["caps_start"] == ["CAP_NET_ADMIN", "CAP_NET_RAW"]
+    assert box["caps_running"] == ["CAP_NET_ADMIN"] and box["seccomp"] == "kill" and box["max_files"] == 64
+    assert "-Z log" in plan(tmp_path, root, "--mode", "borrow", "--owl-seccomp", "log")["argv"]
+    off = plan(tmp_path, root, "--mode", "borrow", "--owl-seccomp", "off")
+    assert "-Z" not in off["argv"].split() and "-U" in off["argv"].split()
+    as_root = plan(tmp_path, root, "--mode", "borrow", "--owl-root")["owl"]
+    assert (as_root["sandbox"]["user"], as_root["sandbox"]["uid"]) == ("root", None)
+    assert not any("no user airdrop-owl" in w for w in as_root["warnings"])
+    # an OWL from before the sandbox: no -U/-Z, a warning, and still not root
+    old = plan(tmp_path, root, "--mode", "borrow", owl_usage=[u for u in _OWL_USAGE if u != b"-Z wants kill|log|off"])
+    assert "-U" not in old["argv"].split() and "-Z" not in old["argv"].split()
+    assert any("no -U/-Z" in w for w in old["owl"]["warnings"]) and old["owl"]["sandbox"]["seccomp"] == "unsupported"
+    assert old["owl"]["sandbox"]["user"] == user
+
+
+def _kernel(root: Path, release: str) -> Path:
+    (root / "proc/sys/kernel").mkdir(parents=True, exist_ok=True)
+    (root / "proc/sys/kernel/osrelease").write_text(release + "\n")
+    return root
+
+
 def test_shared_mode_never_registers_stations(tmp_path):
-    root = _laptop(tmp_path, "rtw89_8852be")
+    root = _kernel(_laptop(tmp_path, "mt7921e"), "7.2.5-1-tuf")
     p = plan(tmp_path, root, "--mode", "shared", "--channel", "36", "--tx-agg")
     assert p["stations"] == "none" and p["mode"] == "shared" and "-H" not in p["argv"].split()
+    assert p["active_monitor"] is True and "-i awdlact" in p["argv"]
+
+
+def _refused(tmp: Path, root: Path, *flags: str) -> str:
+    owl = tmp / "owl"
+    owl.write_bytes(b"\0".join([b"OWL"] + _OWL_USAGE))
+    r = subprocess.run([str(HELPER), "plan", "--root", str(root), "--owl", str(owl), "--iface", "wlan0", *flags],
+                       capture_output=True, text=True, timeout=10)
+    assert r.returncode == 1, r.stdout + r.stderr
+    out = json.loads(r.stdout)
+    assert out["state"] == "error"
+    return out["message"]
+
+
+def test_shared_mode_is_refused_without_an_active_monitor(tmp_path):
+    # Linux 7.3 (commit 6f6c9800e54c) took active monitor from MT792x; rtw89 never had it.
+    mt73 = _kernel(_laptop(tmp_path, "mt7921e"), "7.3.7-2-cachyos")
+    message = _refused(tmp_path, mt73, "--mode", "shared", "--channel", "149")
+    assert "--mode borrow" in message and "6f6c9800e54c" in message
+    assert "no active monitor" in _refused(tmp_path, _laptop(tmp_path, "rtw89_8852be"), "--mode", "shared", "--channel", "36")
+    # --radio plain asks for shared without one (experiments): allowed, OWL on awdlmon
+    plain = plan(tmp_path, mt73, "--mode", "shared", "--channel", "149", "--radio", "plain")
+    assert plain["mode"] == "shared" and "-i awdlmon" in plain["argv"]
+    # borrow runs on awdlmon and lets the hidden access point acknowledge
+    borrow = plan(tmp_path, mt73, "--mode", "borrow")
+    assert borrow["active_monitor"] is False and "-i awdlmon" in borrow["argv"] and "6f6c9800e54c" in borrow["active_monitor_why"]
+
+
+def test_auto_shares_only_where_the_card_can(tmp_path):
+    mt72 = _kernel(_laptop(tmp_path, "mt7921e"), "7.2.5")
+    mt73 = _kernel(_laptop(tmp_path, "mt7921e"), "7.3.7")
+    assert plan(tmp_path, mt72, "--mode", "borrow", "--station", "149")["auto"]["mode"] == "shared"
+    auto = plan(tmp_path, mt73, "--mode", "borrow", "--station", "149")["auto"]
+    assert auto["mode"] == "borrow" and "active monitor" in auto["why"]
+    assert plan(tmp_path, mt72, "--mode", "borrow", "--station", "36")["auto"]["mode"] == "borrow"
+    assert plan(tmp_path, mt72, "--mode", "borrow")["auto"]["mode"] == "borrow"  # not connected
 
 
 # ---- the client's link, with a scripted helper ----------------------------------------------
@@ -1209,6 +1348,10 @@ _FAKE_HELPER = """#!/usr/bin/env python3
 import json, os, sys
 for line in json.loads(os.environ.get("FAKE_HELPER_LINES", "[]")):
     print(json.dumps(line), flush=True)
+    if line["state"] == "up":
+        sys.stdin.read()
+        print(json.dumps({"state": "down"}), flush=True)
+        sys.exit(0)
 sys.exit(int(os.environ.get("FAKE_HELPER_EXIT", "1")))
 """
 
@@ -1221,6 +1364,92 @@ def _scripted_link(tmp: Path, lines: list[dict], pkexec_exit: int | None = None)
     pkexec.write_text("#!/bin/sh\nexec \"$@\"\n" if pkexec_exit is None else f"#!/bin/sh\nexit {pkexec_exit}\n")
     pkexec.chmod(0o755)
     return {"AIRDROP_PKEXEC": str(pkexec), "AIRDROP_HELPER": str(helper), "FAKE_HELPER_LINES": json.dumps(lines)}
+
+
+@pytest.mark.parametrize(("shape", "cadence", "flags"),
+                         [("", "", ""), ("", "rfc", ""), ("v1", "v1", "0x3FB"), ("zeroconf", "zeroconf", "0x1B3FB")])
+def test_mdns_to_consent_and_saved_file(tmp_path, shape, cadence, flags):
+    """Only lo exists here. A local multicast route delivers even with IPV6_MULTICAST_LOOP off."""
+    import shutil
+    import sys
+    if not shutil.which("unshare") or not shutil.which("ip"):
+        pytest.skip("needs unshare and iproute2")
+    setup = """
+        ip link set lo up multicast on
+        ip -6 addr add fe80::1234/64 dev lo nodad
+        ip -6 route add local ff02::fb/128 dev lo src fe80::1234
+    """
+    # Check privileges separately. A CLI failure after setup must fail the test.
+    ns = ["unshare", "-rn", "sh", "-ec"]
+    check = """
+import socket, struct
+with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+    group = "ff02::fb"
+    idx = socket.if_nametoindex("lo")
+    sock.settimeout(1)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, 0)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, socket.inet_pton(socket.AF_INET6, group) + struct.pack("I", idx))
+    sock.bind((group, 5353, 0, idx))
+    sock.sendto(b"test", (group, 5353, 0, idx))
+    assert sock.recv(4) == b"test"
+"""
+    probe = subprocess.run(ns + [setup + 'exec "$@"', "probe", sys.executable, "-c", check],
+                           capture_output=True, text=True, timeout=5)
+    if probe.returncode:
+        pytest.skip(f"isolated IPv6 multicast unavailable: {probe.stderr.strip()}")
+    run = "import sys; sys.path.insert(0, sys.argv[1]); import test_e2e_transfer as t; t._mdns_transfer(t.Path(sys.argv[2]), *sys.argv[3:])"
+    subprocess.run(ns + [setup + 'exec "$@"', "mdns", sys.executable, "-c", run, str(Path(__file__).parent), str(tmp_path), shape, cadence, flags],
+                   check=True, timeout=70)
+
+
+def _mdns_transfer(tmp, shape, cadence, flags):
+    import struct
+    env = _scripted_link(tmp, [{"state": "up", "api": 11, "mode": "shared", "channel": 149, "iface": "lo"}])
+    env.update(DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={tmp}/no-bus", AIRDROP_TXT_FLAGS=flags,
+               AIRDROP_MDNS_SHAPE=shape, AIRDROP_MDNS_CADENCE=cadence)
+    rhome, shome = tmp / "rx", tmp / "tx"
+    rhome.mkdir()
+    shome.mkdir()
+    note = tmp / "note.txt"
+    note.write_text("via mDNS")
+    rx = JsonCli(rhome, CLI, "receive", "--no-ble-scan", "--iface", "lo", "--port", "0", "--ask",
+                 "--name", "Linux Box", "--dump", str(rhome / "dump"), env=env)
+    try:
+        port = rx.wait("visible")["port"]
+        # This socket never joins the group. An unsolicited announcement
+        # cannot satisfy the query or mask a multicast-only implementation.
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp:
+            idx = socket.if_nametoindex("lo")
+            udp.settimeout(3)
+            udp.bind(("fe80::1234", 5353, 0, idx))
+            question = b"\x08_airdrop\x04_tcp\x05local\0" + struct.pack("!HH", 12, 0x8001)
+            udp.sendto(struct.pack("!6H", 0, 0, 1, 0, 0, 0) + question, ("ff02::fb", 5353, 0, idx))
+            packet, source = udp.recvfrom(1500)
+            answers, extra = {"": (1, 5), "v1": (1, 3), "zeroconf": (5, 0)}[shape]
+            assert source[1] == 5353 and struct.unpack("!6H", packet[:12]) == (0, 0x8400, 0, answers, 0, extra)
+        tx = JsonCli(shome, SENDER_CLI, "send", "--iface", "lo", "--dump", str(shome / "dump"), env=env)
+        try:
+            peer = tx.wait("peer")
+            assert peer["name"] == "Linux Box" and peer["available"]
+            mdns = json.loads(next(shome.glob("dump/*/*-mdns.json")).read_text())
+            assert mdns["host"] == peer["id"] == "fe80::1234%lo" and mdns["port"] == port
+            discover = json.loads(next(rhome.glob("dump/*/*-Discover.json")).read_text())
+            expected = int(flags, 0) if flags else RECEIVER_FLAGS
+            assert int(mdns["txt"]["flags"]) == discover["plist"]["DeviceSupportFlags"] == expected
+            tx.send(pick=peer["id"], paths=[str(note)])
+            ask = rx.wait("ask", asking=True)
+            rx.send(answer="accept", id=ask["id"])
+            rx.wait("answered", by="user", decision="accept")
+            rx.wait("transfer", phase="done", id=ask["id"])
+            tx.wait("transfer", phase="done")
+            assert (rx.downloads / note.name).read_bytes() == note.read_bytes()
+        finally:
+            tx.close()
+    finally:
+        rx.close()
+    for cli in (rx, tx):
+        assert not cli.bad and not cli.seen("error")
+        assert [e["phase"] for e in cli.seen("session")] == ["starting", "up", "down"]
 
 
 def _find_with_link(home: Path, env: dict) -> tuple[int, dict, str]:

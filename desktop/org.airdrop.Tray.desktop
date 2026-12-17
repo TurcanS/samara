@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AirDrop
+Comment=Send and receive files with nearby Apple devices
+Icon=folder-remote
+Exec=airdrop-tray
+Terminal=false
+Categories=Network;FileTransfer;

@@ -1,7 +1,8 @@
 # Build from the source tree:  cd packaging && makepkg -si
+# Optional Wi-Fi driver packages have their own split PKGBUILD in dkms/.
 pkgname=samara
 pkgver=0.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc="AirDrop for Linux: send and receive with Apple devices over AWDL (OWL)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/TurcanS/samara"
@@ -9,8 +10,13 @@ license=('GPL-3.0-or-later')
 # airdrop: openssl. airdrop-helper runs iw, ip, nmcli, resolvectl and modinfo, and talks
 # to NetworkManager and BlueZ over D-Bus. owl: libpcap, libev, libnl.
 depends=('openssl' 'zlib' 'polkit' 'iw' 'iproute2' 'networkmanager' 'bluez' 'systemd' 'kmod'
-         'libpcap' 'libev' 'libnl')
-optdepends=('notification-daemon: desktop notifications, and the accept question of --prompter notify')
+         'libpcap' 'libev' 'libnl' 'python' 'python-gobject' 'gtk3' 'libayatana-appindicator')
+optdepends=('notification-daemon: desktop notifications, and the accept question of --prompter notify'
+            'nautilus-python: Send with AirDrop in Nautilus'
+            'dolphin: Send with AirDrop in Dolphin'
+            'airdrop-rtw89-dkms: RTL8852BE aggregation on Linux 7.3.7–7.3.9'
+            'airdrop-mt7921-dkms: experimental MT7921 PCIe patches on Linux 7.3.7–7.3.9 (borrow only, speed unverified)')
+backup=('etc/xdg/autostart/airdrop-tray.desktop')
 makedepends=('git' 'cmake' 'cargo')
 provides=('airdrop-linux')
 conflicts=('airdrop-linux')
@@ -22,15 +28,26 @@ source=("owl::git+https://github.com/seemoo-lab/owl.git#commit=${_owlcommit}"
         "googletest::git+https://github.com/google/googletest.git")
 sha256sums=('SKIP' 'SKIP' 'SKIP')
 
-_tree() { realpath "$startdir/.."; }
+# This local recipe is sourced from packaging/. Snapshot the working files
+# once so the build and fakeroot package steps use the same staged tree.
+_checkout=$(realpath ..)
+_tree() { printf '%s\n' "$srcdir/airdrop"; }
 
 prepare() {
+  (
+    cd "$_checkout"
+    shopt -s nullglob
+    mkdir -p "$(_tree)"
+    cp -r --parents Cargo.toml Cargo.lock crates README.md NOTICE scripts/airdrop-dkms.sh docs/{DKMS,DESKTOP,POLKIT}.md \
+      desktop packaging/{owl-airdrop.patch,*.policy,*.service,*.rules.example,*.sysusers} "$(_tree)"
+  )
+
   cd owl
   git submodule init
   git config submodule.radiotap.url "$srcdir/radiotap"
   git config submodule.googletest.url "$srcdir/googletest"
   git -c protocol.file.allow=always submodule update
-  git apply "$startdir/owl-airdrop.patch"
+  git apply "$(_tree)/packaging/owl-airdrop.patch"
 
   cd "$(_tree)"
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
@@ -47,14 +64,26 @@ build() {
 package() {
   local tree; tree=$(_tree)
   install -Dm755 target/release/airdrop "$pkgdir/usr/bin/airdrop"
+  install -Dm755 "$tree/scripts/airdrop-dkms.sh" "$pkgdir/usr/bin/airdrop-dkms"
   install -Dm755 target/release/airdrop-helper "$pkgdir/usr/lib/airdrop/airdrop-helper"
   install -Dm755 owl-build/daemon/owl "$pkgdir/usr/lib/airdrop/owl"
+  install -Dm755 "$tree/desktop/airdrop-tray" -t "$pkgdir/usr/bin"
+  sed -i '1s|^#!/usr/bin/env python3|#!/usr/bin/python3|' "$pkgdir/usr/bin/airdrop-tray"
+  install -Dm644 "$tree/desktop/airdrop_client.py" -t "$pkgdir/usr/lib/airdrop"
+  install -Dm644 "$tree/desktop/org.airdrop.Tray.desktop" -t "$pkgdir/usr/share/applications"
+  install -Dm644 "$tree/desktop/airdrop-tray.desktop" -t "$pkgdir/etc/xdg/autostart"
+  install -Dm644 "$tree/desktop/airdrop-send.desktop" -t "$pkgdir/usr/share/kio/servicemenus"
+  install -Dm644 "$tree/desktop/airdrop_nautilus.py" -t "$pkgdir/usr/share/nautilus-python/extensions"
   install -Dm644 "$tree/packaging/org.airdrop.helper.policy" \
     "$pkgdir/usr/share/polkit-1/actions/org.airdrop.helper.policy"
+  # OWL's account; pacman's systemd-sysusers hook creates it on install.
+  install -Dm644 "$tree/packaging/airdrop-owl.sysusers" "$pkgdir/usr/lib/sysusers.d/airdrop-owl.conf"
   install -Dm644 "$tree/packaging/airdrop-receive.service" \
     "$pkgdir/usr/lib/systemd/user/airdrop-receive.service"
   install -Dm644 "$tree/packaging/50-airdrop-background.rules.example" \
     "$pkgdir/usr/share/doc/$pkgname/50-airdrop-background.rules.example"
+  install -Dm644 "$tree/docs/"{DKMS,DESKTOP,POLKIT}.md -t "$pkgdir/usr/share/doc/$pkgname"
+  install -Dm644 owl/radiotap/COPYING "$pkgdir/usr/share/doc/$pkgname/COPYING.radiotap"
   install -Dm644 "$tree/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "$tree/NOTICE" "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
 }

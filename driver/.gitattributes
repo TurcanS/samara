@@ -1,0 +1,2 @@
+# Unified diff context prefixes a space even on empty and tab-indented C lines.
+*.diff whitespace=-blank-at-eol,-space-before-tab

@@ -16,6 +16,17 @@ DRV="$ROOT/vendor/rtw89-driver"
 IFACE="${IFACE:-wlan0}"
 KREL="$(uname -r)"
 STACK=(rtw89_core rtw89_pci rtw89_8852b_common rtw89_8852b rtw89_8852be)
+case ${1:-status} in
+  load|install-boot|revert)
+    # Revert uses modprobe, which would select the DKMS override again.
+    for module in "${STACK[@]}"; do
+      if [[ $(modinfo -n "$module" 2>/dev/null) == */updates/dkms/* ]]; then
+        echo "Refusing $1: DKMS controls $module. Revert would reload DKMS. Remove the override and reboot first (docs/DKMS.md). To go back to the DKMS build now: sudo modprobe -r rtw89_8852be rtw89_8852b rtw89_8852b_common rtw89_pci rtw89_core && sudo modprobe rtw89_8852be, or reboot." >&2
+        exit 1
+      fi
+    done
+    ;;
+esac
 MARK=/run/airdrop-rtw89-build
 variant="${2:-}"
 if [ -z "$variant" ]; then
@@ -43,6 +54,10 @@ wait_wifi() {
 }
 
 status() {
+  if [[ $(cat /sys/module/rtw89_core/version 2>/dev/null) == *-airdrop ]]; then
+    echo "rtw89: AirDrop DKMS build loaded"
+    return
+  fi
   if [ -z "$(loaded rtw89_core)" ]; then echo "rtw89: not loaded"; return; fi
   local v found=""
   for v in awdl stock; do

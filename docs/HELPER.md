@@ -11,7 +11,8 @@ pkexec airdrop-helper up --iface wlan0 [--mode shared|borrow] [--channel auto|6|
 pkexec airdrop-helper recover --iface wlan0
 pkexec airdrop-helper probe --iface wlan0
 airdrop-helper api                         # Rust only: prints the API level, no root needed
-airdrop-helper plan --iface wlan0 [up flags] [--root DIR] [--owl PATH]   # what `up` would do, as JSON; no root, changes nothing
+airdrop-helper plan --iface wlan0 [up flags] [--root DIR] [--owl PATH] [--station CH]   # what `up` would do, as JSON; no root, changes nothing
+airdrop-helper caps --iface wlan0          # hidden: {"available": true|false|null, "why": ...} for an active monitor; no root
 ```
 
 The messages below are typed in `crates/airdrop-link/src/msg.rs`, which both the helper and the client use;
@@ -22,7 +23,8 @@ neither spells a key by hand. The client runs the helper through pkexec, or thro
   (client exited, crashed or was killed) starts teardown. Bytes written to it are read and dropped.
 - **SIGTERM** starts the same teardown. **SIGINT and SIGHUP are ignored**: the terminal's Ctrl-C belongs to the
   client, which then closes the pipe. During teardown SIGTERM is ignored too.
-- Children (OWL, tools) run in their own session so the terminal's Ctrl-C cannot kill them mid-restore.
+- Children (OWL, tools) run in their own session so the terminal's Ctrl-C cannot kill them mid-restore. OWL runs
+  as its own user `airdrop-owl` (`nobody`, with a warning, where it does not exist) with reduced capabilities (§4).
 - **stdout: one JSON object per line**, always with `state`:
 
 | `state` | Fields | Meaning |
@@ -105,7 +107,19 @@ Files read: `/sys/class/net/*` (incl. `device/driver`, which picks the driver fa
 
 ## 4. OWL command line (borrow mode on 5 GHz, all defaults)
 
-`owl -i awdlact -c 149 -N -P 10000 -I -S -H -V -R -C 149 -r auto-ht|auto -A -p 16 [-G awdlgo | -g awdlgo]`
+`owl -i awdlact -c 149 -N -P 10000 -I -S -H -V -R -C 149 -r auto-ht|auto -A -p 16 [-G awdlgo | -g awdlgo] -U -Z kill`
+
+**Privileges (2026-12-16, `docs/OWL-SECURITY.md`).** OWL no longer runs as root. `Owl::start` starts it as `airdrop-owl`
+(its own system user and group, from `packaging/airdrop-owl.sysusers`; `nobody` with a warning on installs without
+it, never root; no supplementary groups) with `CAP_NET_ADMIN` and `CAP_NET_RAW` as its only capabilities (ambient, bounding set
+reduced to them), no new privileges, no descriptors beyond stdin/stdout/stderr, no core dumps, at most 64 open
+files, its log capped at 256 MiB, working directory `/`. `-U`: once initialised OWL keeps `CAP_NET_ADMIN` only
+(neighbour entries, stations, channel switches). `-Z kill`: then a system-call allow-list; a call outside it ends
+OWL, which the helper reports as for any OWL failure (`OWL stopped`). Hidden flags (through `AIRDROP_HELPER_ARGS`):
+`--owl-seccomp log|off` (log mode: calls outside the list go through and are logged, for validating a machine),
+`--owl-root` (debugging: OWL started as root as before; it still drops after init). An OWL without `-U`/`-Z`
+(usage string `-Z wants kill|log|off`) gets neither, still runs as `airdrop-owl`, and the helper warns. `plan` shows all
+of it under `owl.sandbox`. The OWL binary must be executable by others (0755, as installed).
 
 `-G awdlgo` with `--tx-agg` (what the client passes for `send` since API 11) when the loaded driver build has the
 `awdl_ba` parameter (mt7921e, or our rtw89 build). On rtw89 (`driver.rs` `Family::needs_station`) every borrow
@@ -153,6 +167,9 @@ The level is reported in `up` (`api`); the client warns when it is lower than it
 | 11 (same number) | 2026-11-30 | Monitor vifs get MTU 1600, so an OWL from the 2026-11-30 patch runs awdl0 at MTU 1500 (the iPhone's; 1450 before). Hidden `--vht-ampdu-exp 0-7` (OWL `-E`, default 7). Channel check reads OWL's log incrementally. Client unchanged; not yet on the radio (EXPERIMENTS "Code pass 2026-11-30") |
 | 11 (same number) | 2026-11-30 | Architecture pass: messages, channels, API level and the Wi-Fi driver profile live in `crates/airdrop-link` (shared with the client); `error` may carry `code: busy`; hidden `plan` subcommand; the GO beacon's VHT caps claim OWL's A-MPDU exponent; OWL is read before anything changes (a missing OWL now fails before Wi-Fi is paused). OWL command lines unchanged |
 | 11 (same number) | 2026-11-30 | Hidden `--owl-sndbuf BYTES` (OWL `-W`, experiment E-SNDBUF); `plan` reports `active_monitor` and the interface OWL would really use |
+| 11 (same number) | 2026-12-16 | OWL runs as `nobody` with `CAP_NET_ADMIN` + `CAP_NET_RAW`, then `CAP_NET_ADMIN` only (`-U`) under a system-call allow-list (`-Z kill`); hidden `--owl-seccomp kill\|log\|off`, `--owl-root`; `plan` reports `owl.sandbox` (`docs/OWL-SECURITY.md`). Client unchanged: no message or flag it relies on changed. Not yet on the radio |
+| 11 (same number) | 2026-12-17 | OWL runs as its own system user `airdrop-owl` (sysusers.d, created by the packages) instead of the shared `nobody`; without it, `nobody` and a warning; `plan` reports `owl.sandbox.uid`/`gid` |
+| 11 (same number) | 2026-12-17 | Shared mode needs an active monitor: `up --mode shared` (and the legacy `auto`) is refused before anything changes when nl80211 does not advertise `NL80211_FEATURE_ACTIVE_MONITOR` (rtw89; MT792x from Linux 7.3), unless `--radio plain`. Hidden `caps` subcommand; the client's auto picks shared only when `caps` says yes (an older helper without `caps`: the driver rule in `Profile::active_monitor`). `plan` adds `mode_why`, `auto`, `station`, `active_monitor_why` and `--station` |
 
 ## 6. OWL log lines the helper reads
 

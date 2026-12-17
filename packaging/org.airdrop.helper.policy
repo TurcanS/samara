@@ -14,5 +14,6 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/airdrop/airdrop-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">up</annotate>
   </action>
 </policyconfig>

@@ -4,6 +4,7 @@
 use crate::nl80211::{Nl80211, Width};
 use crate::out::log;
 use crate::sys::{self, DEBUGFS};
+use airdrop_link::driver::{ActiveMonitor, Profile};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -83,6 +84,14 @@ pub fn beacon_tail(channel: u32, width: Width, vht_ampdu_exp: u32) -> Vec<u8> {
         b.extend([192, 5, 1, centre, 0, 0xfc, 0xff]);
     }
     b
+}
+
+/// Can `iface`'s card run an active monitor? The kernel's feature flag when nl80211 answers,
+/// else the driver rule (`Profile::active_monitor`). Needs no privileges.
+pub fn active_monitor(nl: Option<&mut Nl80211>, iface: &str, profile: &Profile) -> ActiveMonitor {
+    let wiphy = sys::phy_of(iface).as_deref().and_then(sys::phy_index);
+    let advertised = nl.zip(wiphy).and_then(|(nl, w)| nl.supports_active_monitor(w).ok());
+    profile.active_monitor(advertised)
 }
 
 /// Create a monitor vif (replacing a leftover of the same name).

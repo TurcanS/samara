@@ -1,0 +1,72 @@
+# Build from this directory without -i, then install only the relevant package.
+pkgbase=airdrop-drivers-dkms
+pkgname=(airdrop-rtw89-dkms airdrop-mt7921-dkms)
+pkgver=0.2.0
+pkgrel=2
+pkgdesc='Optional Wi-Fi driver patches for AirDrop on Linux 7.3.7–7.3.9'
+arch=('any')
+url='https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/drivers/net/wireless?h=linux-7.3.y'
+license=('GPL-2.0-only')
+depends=('dkms>=3.5.1')
+optdepends=('clang: kernels built with LLVM' 'lld: kernels built with LLVM' 'llvm: kernels built with LLVM')
+options=('!strip' '!debug')
+source=(https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.{7,9}.tar.xz
+        build.sh rtw89.conf mt7921.conf mt7921-abi.sh
+        rtw89-awdl.diff mt7921-awdl.diff DKMS.md
+        airdrop-dkms-kernel.hook airdrop-dkms-kernel.sh)
+noextract=(linux-7.3.{7,9}.tar.xz)
+sha256sums=('c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d'
+            '0b4e36affa68dcfe85fee4575e1760060fbf5d47b1794d63f9509c1a5dcc34ae'
+            '8eb09889c3d76cdc744efd72470663ffba059948c3024327a54093a8c8245ec9'
+            '7e8b849ed44c8aa84e8f83f7949eed1f75ec7e2107fb6450d07b11a7ced2bf1d'
+            'f158969beeb4c2c483834d050e590b8188b62643f975074657c91dbcdae1adb8'
+            '982e0db824585be47b1e977a2278466c2a771d161c468bcb6a569ba2388d9df4'
+            '2609f8f196c43c46c058240472baa6b53fa3ed65fed6e174bfd4da864020735f'
+            'ca44eba118809b57c376445a8615ce6c6b7b0952b13f0a228e296586f49fb243'
+            '1cd5aeebb04abecce32e18a231a2a714f7cc859f90bab8c88268da4e6113087a'
+            'b5879bebf67b6abd6752f251e380b7f60936e3bc242f120145f2e1306e79bb13'
+            '293658278add52bc77f9d912e6d10cb1d72981ceac410565f5f50731aa38cc0a')
+
+prepare() {
+  local release
+  for release in 7.3.7 7.3.9; do
+    bsdtar -xf "linux-$release.tar.xz" "linux-$release/drivers/net/wireless/"{realtek/rtw89,mediatek/mt76}
+  done
+}
+
+_package_driver() {
+  local family=$1 driver=$2 patch=$3
+  local dest="$pkgdir/usr/src/airdrop-$family-$pkgver"
+  install -Dm644 "$family.conf" "$dest/dkms.conf"
+  sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=$pkgver/" "$dest/dkms.conf"
+  echo "PACKAGE_RELEASE=$pkgrel" >> "$dest/dkms.conf"
+  install -Dm755 build.sh "$dest/build.sh"
+  if [[ $family == mt7921 ]]; then
+    install -Dm644 mt7921-abi.sh "$dest/mt7921-abi.sh"
+  fi
+  install -Dm644 "$patch" "$dest/$patch"
+  # The two driver subtrees in v7.3.8 are byte-identical to v7.3.9.
+  local release
+  for release in 7.3.7 7.3.9; do
+    cp -r --parents "linux-$release/drivers/net/wireless/$driver" "$dest/"
+  done
+  ln -s linux-7.3.9 "$dest/linux-7.3.8"
+  install -Dm644 DKMS.md "$pkgdir/usr/share/doc/$pkgname/DKMS.md"
+
+  # Separate paths let both packages coexist.
+  local alpm="$pkgdir/usr/share/libalpm" name="airdrop-$family-kernel"
+  install -Dm644 airdrop-dkms-kernel.hook "$alpm/hooks/$name.hook"
+  install -Dm755 airdrop-dkms-kernel.sh "$alpm/scripts/$name"
+  sed -i "s/@family@/$family/g; s/@version@/$pkgver/g" "$alpm/hooks/$name.hook" "$alpm/scripts/$name"
+}
+
+package_airdrop-rtw89-dkms() {
+  pkgdesc='RTL8852BE AWDL aggregation and shared rtw89 stack for Linux 7.3.7–7.3.9'
+  _package_driver rtw89 realtek/rtw89 rtw89-awdl.diff
+}
+
+package_airdrop-mt7921-dkms() {
+  pkgdesc='Experimental MT7921 PCIe AirDrop rate and aggregation patches for Linux 7.3.7–7.3.9 (borrow only)'
+  depends+=('bpf')  # bpftool: the build refuses without it on kernels with module BTF
+  _package_driver mt7921 mediatek/mt76 mt7921-awdl.diff
+}

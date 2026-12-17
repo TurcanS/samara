@@ -300,7 +300,8 @@ async fn dispatch(inner: &Arc<Inner>, method: &str, path: &str, head: &Head, con
             if let Some(d) = &inner.dump {
                 d.request(&peer, method, path, headers_json(&head.headers), &body, Some(200), None);
             }
-            reply(conn, 200, &wire::discover_response(&name, &model, inner.settings.media_caps.as_deref()), true).await
+            let close = head.headers.get("connection").is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")));
+            reply(conn, 200, &wire::discover_response(&name, &model, inner.settings.media_caps.as_deref()), !close).await
         }
         "/Ask" => ask(inner, head, conn, ip, fd, &name, &model).await,
         "/Upload" => {

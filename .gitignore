@@ -7,6 +7,10 @@ packaging/owl/
 packaging/radiotap/
 packaging/googletest/
 packaging/*.pkg.tar.*
+packaging/dkms/pkg/
+packaging/dkms/src/
+packaging/dkms/linux-*.tar.xz
+packaging/dkms/*.pkg.tar.*
 *.ko
 *.o
 *.mod
@@ -51,3 +55,4 @@ __pycache__/
 .vscode/
 *.swp
 .DS_Store
+!tests/fixtures/**/*.pcap

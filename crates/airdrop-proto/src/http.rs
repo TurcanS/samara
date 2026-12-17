@@ -6,6 +6,12 @@ use std::fmt;
 
 /// Discover/Ask plists are small; refuse anything absurd.
 pub const MAX_SMALL_BODY: usize = 16 << 20;
+/// Header lines in one head. An iPhone sends about ten; each new name is compared with
+/// every earlier one (repeats are joined), so 36 000 short names in a 256 KiB head took
+/// 2 s of CPU to parse.
+pub const MAX_HEADERS: usize = 128;
+/// A chunk-size or trailer line.
+const MAX_LINE: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
@@ -83,7 +89,11 @@ impl Head {
 /// `\r\n\r\n` is there, `Ok(None)` while more bytes are needed.
 pub fn parse_head(buf: &[u8], limit: usize) -> Result<Option<(Head, usize)>, HttpError> {
     let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return if buf.len() > limit { Err(HttpError::HeadTooLarge) } else { Ok(None) };
+        // Past the limit a head can still end within it if its blank line started there and
+        // only part of it has arrived: refusing that made the answer depend on how the bytes
+        // were split (a head ending exactly at the limit passed in one read, not byte-wise).
+        let ending = (buf.len().saturating_sub(3)..buf.len().min(limit + 1)).any(|i| b"\r\n\r\n".starts_with(&buf[i..]));
+        return if buf.len() > limit && !ending { Err(HttpError::HeadTooLarge) } else { Ok(None) };
     };
     if end > limit {
         return Err(HttpError::HeadTooLarge);
@@ -93,7 +103,10 @@ pub fn parse_head(buf: &[u8], limit: usize) -> Result<Option<(Head, usize)>, Htt
     let mut lines = text.split("\r\n");
     let start = lines.next().unwrap_or_default().to_string();
     let mut headers = Headers::default();
-    for line in lines.filter(|l| !l.is_empty()) {
+    for (i, line) in lines.filter(|l| !l.is_empty()).enumerate() {
+        if i == MAX_HEADERS {
+            return Err(HttpError::HeadTooLarge);
+        }
         let (k, v) = line.split_once(':').ok_or_else(|| HttpError::Malformed(format!("header line {line:?}")))?;
         headers.add(k.trim().to_ascii_lowercase(), v.trim().to_string());
     }
@@ -126,21 +139,48 @@ enum Body {
     Done,
 }
 
+/// Finds the end of a head as bytes arrive. Each look searches only what was added since
+/// the last one: searching from the start every time made a head sent a byte at a time (one
+/// TLS record each) cost quadratic time, up to the head limit. `Conn::read_head` and the http
+/// fuzz target both drive it.
+#[derive(Debug, Default)]
+pub struct HeadReader {
+    searched: usize,
+}
+
+impl HeadReader {
+    /// `Ok(Some((head, used)))` once `buf` holds a complete head (the reader is then ready for
+    /// the next one), `Ok(None)` while more bytes are needed: append to `buf` and call again.
+    pub fn poll(&mut self, buf: &[u8], limit: usize) -> Result<Option<(Head, usize)>, HttpError> {
+        let from = self.searched.saturating_sub(3);
+        let ended = buf.get(from..).is_some_and(|b| b.windows(4).any(|w| w == b"\r\n\r\n"));
+        if (ended || buf.len() > limit)
+            && let Some(found) = parse_head(buf, limit)?
+        {
+            self.searched = 0;
+            return Ok(Some(found));
+        }
+        self.searched = buf.len();
+        Ok(None)
+    }
+}
+
 /// Decodes a chunked or Content-Length body. Each `step` consumes a prefix of the input
-/// and returns how many bytes it consumed.
+/// and returns how many bytes it consumed; the next `step` gets the input from there on
+/// (what was not consumed, and what arrived since).
 #[derive(Debug)]
-pub struct BodyDecoder(Body);
+pub struct BodyDecoder(Body, usize);
 
 impl BodyDecoder {
     pub fn new(headers: &Headers) -> Result<Self, HttpError> {
         if headers.is_chunked() {
-            return Ok(Self(Body::ChunkSize));
+            return Ok(Self(Body::ChunkSize, 0));
         }
         let length = match headers.get("content-length") {
             None => 0,
             Some(v) => v.trim().parse::<u64>().map_err(|_| HttpError::BadLength)?,
         };
-        Ok(Self(if length == 0 { Body::Done } else { Body::Length(length) }))
+        Ok(Self(if length == 0 { Body::Done } else { Body::Length(length) }, 0))
     }
 
     pub fn is_done(&self) -> bool {
@@ -187,12 +227,18 @@ impl BodyDecoder {
                     self.0 = Body::ChunkSize;
                 }
                 Body::ChunkSize | Body::Trailers => {
-                    let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
-                        if rest.len() > 4096 {
+                    // Search only what arrived since the last look (`self.1` bytes of this
+                    // line were searched): a line sent a byte at a time cost quadratic time.
+                    let from = self.1.saturating_sub(1);
+                    let window = &rest[from.min(rest.len())..rest.len().min(MAX_LINE + 2)];
+                    let Some(eol) = window.windows(2).position(|w| w == b"\r\n").map(|i| i + from) else {
+                        if rest.len() > MAX_LINE {
                             return Err(HttpError::BadChunk);
                         }
+                        self.1 = rest.len();
                         return Ok((used, Step::NeedMore));
                     };
+                    self.1 = 0;
                     let line = &rest[..eol];
                     used += eol + 2;
                     if self.0 == Body::Trailers {

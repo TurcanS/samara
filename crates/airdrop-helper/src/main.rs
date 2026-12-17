@@ -135,6 +135,12 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Cmd::Plan(a) => return plan::plan(a),
+        Cmd::Caps(a) => {
+            let profile = airdrop_link::driver::Profile::read(std::path::Path::new("/"), &a.iface);
+            let monitor = radio::active_monitor(nl80211::Nl80211::open().ok().as_mut(), &a.iface, &profile);
+            println!("{}", json!(monitor));
+            return ExitCode::SUCCESS;
+        }
         _ => {}
     }
     if !is_root() {
@@ -142,7 +148,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     match cli.cmd {
-        Cmd::Api | Cmd::Plan(_) => unreachable!("handled above"),
+        Cmd::Api | Cmd::Plan(_) | Cmd::Caps(_) => unreachable!("handled above"),
         Cmd::Probe(a) => probe(&a.iface),
         Cmd::Recover(a) => {
             // A live session undoes its own changes; recovering under it would pull the radio

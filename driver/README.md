@@ -1,5 +1,8 @@
 # Driver patches
 
+For persistent installation, kernel upgrades and rollback see [DKMS](../docs/DKMS.md).
+The commands below are the temporary development alternative. Do not combine the two.
+
 Two cards have a patch: the MediaTek MT7921 (`mt7921-awdl.diff`) and the Realtek RTL8852BE
 (`rtw89-awdl.diff`). Card pages with measurements and troubleshooting are in [`docs/wiki/`](../docs/wiki/Home.md).
 

@@ -13,6 +13,17 @@
 # Wi-Fi drops for a few seconds during the swap and NetworkManager reconnects.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+case ${1:-status} in
+  load|install-boot|revert)
+    # Revert uses modprobe, which would select the DKMS override again.
+    for module in mt7921e mt7921_common mt792x_lib mt76; do
+      if [[ $(modinfo -n "$module" 2>/dev/null) == */updates/dkms/* ]]; then
+        echo "Refusing $1: DKMS controls $module. Revert would reload DKMS. Remove the override and reboot first (docs/DKMS.md). To go back to the DKMS build now: sudo modprobe -r mt7921e && sudo modprobe mt7921e, or reboot." >&2
+        exit 1
+      fi
+    done
+    ;;
+esac
 DRV="$ROOT/vendor/mt76-driver"
 # A module carries a vermagic and only loads into the kernel it was built for.
 KO="${KO:-$DRV/mt7921e-awdl-$(uname -r).ko}"
@@ -54,7 +65,9 @@ wait_wifi() {
 }
 
 status() {
-  if [ -z "$(loaded_srcversion)" ]; then
+  if [[ $(cat /sys/module/mt7921e/version 2>/dev/null) == *-airdrop ]]; then
+    echo "mt7921e: AirDrop DKMS build loaded"
+  elif [ -z "$(loaded_srcversion)" ]; then
     echo "mt7921e: not loaded"
   elif [ -e /sys/module/mt7921e/parameters/awdl_ba ]; then
     echo "mt7921e: PATCHED build loaded: HT rates and Block Ack for AWDL peers (awdl_ba=$(cat /sys/module/mt7921e/parameters/awdl_ba))"
