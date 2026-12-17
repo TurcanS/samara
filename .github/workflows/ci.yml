@@ -24,6 +24,9 @@ jobs:
             libnl-route-3-dev pkg-config libssl-dev zlib1g-dev openssl shellcheck python3-pytest
           rustup component add clippy rustfmt
           rustup toolchain install nightly-2026-11-03 --profile minimal
+      - name: Allow unprivileged user namespaces (the sandbox tests drop capabilities inside one)
+        # Ubuntu 24.04 restricts them through AppArmor: unshare works but grants no capabilities.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - id: rustc
         run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
